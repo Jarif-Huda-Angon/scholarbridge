@@ -1,17 +1,23 @@
 {
-    "name": "ScholarBridge",
-    "short_name": "ScholarBridge",
-    "start_url": "/",
-    "display": "standalone",
-    "background_color": "#f8fafc",
-    "theme_color": "#4f46e5",
-    "description": "AI Outreach Portal for Academic Discovery",
-    "icons": [
-        {
-            "src": "https://www.pwabuilder.com/assets/icons/icon_512.png",
-            "sizes": "512x512",
-            "type": "image/png",
-            "purpose": "any maskable"
-        }
-    ]
+  "name": "ScholarBridge",
+  "short_name": "ScholarBridge",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0B0A10",
+  "theme_color": "#0B0A10",
+  "description": "AI Outreach Portal for Academic Discovery",
+  "icons": [
+    {
+      "src": "/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
 }
