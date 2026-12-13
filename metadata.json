@@ -1,0 +1,8 @@
+{
+  "name": "ScholarBridge",
+  "description": "AI-powered academic outreach CRM, scholarship vault, and research pipeline tracker.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

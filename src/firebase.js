@@ -1,24 +1,34 @@
-import { initializeApp } from "firebase/app";
-import { getAnalytics } from "firebase/analytics";
+import { initializeApp, getApps } from "firebase/app";
 import { getFirestore } from "firebase/firestore";
 import { getStorage } from "firebase/storage";
 import { getAuth } from "firebase/auth";
 
-const firebaseConfig = {
-    apiKey: "AIzaSyDSv4XfQmpZvCouylmrVRHFksV55VR3_Ow",
-    authDomain: "scholarbridge-7f62c.firebaseapp.com",
-    projectId: "scholarbridge-7f62c",
-    storageBucket: "scholarbridge-7f62c.firebasestorage.app",
-    messagingSenderId: "1037288700484",
-    appId: "1:1037288700484:web:2cb903f7075115aee59a11",
-    measurementId: "G-HQQJ9P6BKW"
+const envConfig = {
+  apiKey: import.meta.env.VITE_FIREBASE_API_KEY,
+  authDomain: import.meta.env.VITE_FIREBASE_AUTH_DOMAIN,
+  projectId: import.meta.env.VITE_FIREBASE_PROJECT_ID,
+  storageBucket: import.meta.env.VITE_FIREBASE_STORAGE_BUCKET,
+  messagingSenderId: import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID,
+  appId: import.meta.env.VITE_FIREBASE_APP_ID,
 };
 
-// Initialize Firebase
-const app = initializeApp(firebaseConfig);
-const analytics = getAnalytics(app);
+const injectedConfig =
+  typeof globalThis.__firebase_config !== "undefined" ? JSON.parse(globalThis.__firebase_config) : null;
 
-// --- THESE ARE THE CRITICAL MISSING EXPORTS ---
-export const db = getFirestore(app);      // This lets you save profile data
-export const storage = getStorage(app);   // This will handle CV uploads later
-export const auth = getAuth(app);         // This handles the login/sign-up
+const firebaseConfig = injectedConfig?.apiKey ? injectedConfig : envConfig;
+
+export const isFirebaseConfigured = Boolean(firebaseConfig?.apiKey && firebaseConfig?.projectId);
+
+let app = null;
+let db = null;
+let storage = null;
+let auth = null;
+
+if (isFirebaseConfigured) {
+  app = getApps().length > 0 ? getApps()[0] : initializeApp(firebaseConfig);
+  db = getFirestore(app);
+  storage = getStorage(app);
+  auth = getAuth(app);
+}
+
+export { app, db, storage, auth };
