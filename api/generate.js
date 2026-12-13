@@ -136,16 +136,22 @@ async function deductUserQuota(uid, tier, userRef) {
 }
 
 async function callGeminiWithRetry(ai, requestParams) {
-  const delays = [1000, 2000];
+  const delays = [750, 1500];
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
       return await ai.models.generateContent(requestParams);
     } catch (error) {
       if (attempt === 2) throw error;
-      const msg = error?.message || '';
-      const status = error?.status;
-      if (status === 503 || status === 500 || msg.includes('503') || msg.includes('500')) {
-        console.log(`Upstream temporary error. Retrying attempt ${attempt + 1}...`);
+      const msg = String(error?.message || '');
+      const status = Number(error?.status || error?.statusCode) || 0;
+      if (
+        status === 503 ||
+        status === 500 ||
+        msg.includes('503') ||
+        msg.includes('500') ||
+        msg.includes('UNAVAILABLE')
+      ) {
+        console.info(`Transient upstream status (${status || 'retryable'}); retrying attempt ${attempt + 1}...`);
         await new Promise((resolve) => setTimeout(resolve, delays[attempt]));
       } else {
         throw error;
@@ -154,16 +160,21 @@ async function callGeminiWithRetry(ai, requestParams) {
   }
 }
 
-function isQuotaOrModelError(error) {
+function isRecoverableModelError(error) {
   const msg = String(error?.message || '');
-  const status = Number(error?.status) || 0;
+  const status = Number(error?.status || error?.statusCode) || 0;
   return (
     status === 429 ||
     status === 404 ||
     status === 403 ||
+    status === 503 ||
+    status === 500 ||
     msg.includes('429') ||
     msg.includes('404') ||
+    msg.includes('503') ||
+    msg.includes('500') ||
     msg.includes('RESOURCE_EXHAUSTED') ||
+    msg.includes('UNAVAILABLE') ||
     msg.includes('NOT_FOUND')
   );
 }
@@ -200,7 +211,7 @@ async function generateWithFallback(ai, { contents, config, allowUngroundedFallb
     } catch (error) {
       lastError = error;
       const isLast = i === attempts.length - 1;
-      if (!isLast && isQuotaOrModelError(error)) {
+      if (!isLast && isRecoverableModelError(error)) {
         console.warn(`Model ${attempt.model} (grounded=${attempt.grounded}) unavailable (${error?.status || error?.message}); trying fallback...`);
         continue;
       }
@@ -212,13 +223,20 @@ async function generateWithFallback(ai, { contents, config, allowUngroundedFallb
 
 function mapGeminiApiError(error) {
   const msg = String(error?.message || '');
-  const status = Number(error?.status) || 0;
+  const status = Number(error?.status || error?.statusCode) || 0;
 
   if (status === 429 || msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED')) {
     return {
       status: 429,
       error: 'RATE_LIMIT_EXCEEDED',
       message: 'Gemini API quota or rate limit exceeded (429 RESOURCE_EXHAUSTED). Wait a minute and retry, or select a billing-enabled API key in Settings > Secrets.',
+    };
+  }
+  if (status === 503 || msg.includes('503') || msg.includes('UNAVAILABLE')) {
+    return {
+      status: 503,
+      error: 'UPSTREAM_UNAVAILABLE',
+      message: 'Gemini AI is temporarily busy (503). Please try again in a few seconds.',
     };
   }
   if (status === 403 || msg.includes('403') || msg.includes('PERMISSION_DENIED')) {

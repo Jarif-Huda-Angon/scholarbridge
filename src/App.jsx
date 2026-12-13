@@ -181,7 +181,14 @@ const AuthScreen = ({ initialSignUp = false, onBackToLanding, onLocalAuthSuccess
     try {
       if (isFirebaseConfigured && auth) {
         if (isSignUp) {
-          await createUserWithEmailAndPassword(auth, email, password);
+          const userCredential = await createUserWithEmailAndPassword(auth, email, password);
+          if (db && userCredential?.user?.uid) {
+            await setDoc(doc(db, "users", userCredential.user.uid), {
+              email: userCredential.user.email || email.trim(),
+              tier: 'free',
+              drafts_used_this_week: 0,
+            }, { merge: true });
+          }
         } else {
           await signInWithEmailAndPassword(auth, email, password);
         }
@@ -405,7 +412,7 @@ export default function App() {
   // CLOUD SYNC LOGIC (Firestore)
   // ==========================================
 
-  const loadWorkspaceData = async (uid) => {
+  const loadWorkspaceData = async (uid, userEmail = '') => {
     if (isFirebaseConfigured && db) {
       try {
         const docRef = doc(db, "users", uid);
@@ -413,6 +420,14 @@ export default function App() {
 
         if (docSnap.exists()) {
           const data = docSnap.data();
+          const missingAccountFields = {};
+          if (!data.tier) missingAccountFields.tier = 'free';
+          if (data.drafts_used_this_week === undefined) missingAccountFields.drafts_used_this_week = 0;
+          if (userEmail && !data.email) missingAccountFields.email = userEmail;
+          if (Object.keys(missingAccountFields).length > 0) {
+            await setDoc(docRef, missingAccountFields, { merge: true });
+          }
+
           setProfessors(data.professors || initialProfessors);
           setTargetUniversities(data.targetUniversities || initialUniversities);
           setTargetCountries(data.targetCountries || initialCountries);
@@ -423,6 +438,12 @@ export default function App() {
           setSyncState('saved');
           return;
         }
+
+        await setDoc(docRef, {
+          email: userEmail || '',
+          tier: 'free',
+          drafts_used_this_week: 0,
+        }, { merge: true });
       } catch (error) {
         console.error("Error loading data from cloud:", error);
       }
@@ -494,7 +515,7 @@ export default function App() {
       const unsubscribe = onAuthStateChanged(auth, (user) => {
         setCurrentUser(user);
         if (user) {
-          loadWorkspaceData(user.uid);
+          loadWorkspaceData(user.uid, user.email || '');
         }
         setIsAuthLoading(false);
       });
