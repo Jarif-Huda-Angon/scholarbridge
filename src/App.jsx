@@ -5,7 +5,7 @@ import {
   Briefcase, Globe, FileText, Plus, Send, Calendar,
   Building2, BrainCircuit, MessageSquare, PenTool, UploadCloud,
   Loader2, Sparkles, Menu, UserPlus, GitBranch, Save, ChevronRight,
-  PieChart, TrendingUp, Clock, Award, Eye, EyeOff, Link as LinkIcon,
+  PieChart, TrendingUp, Clock, Award, Bell,
   Mail, Lock, LogOut, ExternalLink, ShieldCheck, RefreshCw, ArrowRight, Trash2
 } from 'lucide-react';
 
@@ -14,6 +14,24 @@ import { onAuthStateChanged, signInWithEmailAndPassword, createUserWithEmailAndP
 import { doc, getDoc, setDoc } from 'firebase/firestore';
 import { auth, db, isFirebaseConfigured } from './firebase';
 import LandingScreen from './LandingScreen';
+import ScholarshipWorkspace from './components/ScholarshipWorkspace';
+import {
+  SCHOLARSHIP_STATUSES,
+  DEGREE_LEVEL_OPTIONS,
+  DESTINATION_GROUPS,
+  FUNDING_TYPE_OPTIONS,
+  ENGLISH_TEST_OPTIONS,
+  STANDARDIZED_TEST_OPTIONS,
+  addMultiValueItem,
+  getScholarshipProfileRequirements,
+  getDeadlineReminderInfo,
+  isScholarshipClosed,
+  normalizeScholarshipRecord,
+  normalizeScholarshipStatus,
+  normalizeExternalUrl,
+  parseMultiValueList,
+  toggleMultiValueItem,
+} from './utils/scholarships';
 
 const LOCAL_SESSION_KEY = 'scholarbridge_local_session';
 const LOCAL_USERS_KEY = 'scholarbridge_local_users';
@@ -83,13 +101,6 @@ const extractJSON = (text) => {
   } catch { return null; }
 };
 
-const normalizeExternalUrl = (url) => {
-  const trimmed = String(url || '').trim();
-  if (!trimmed) return '';
-  if (/^https?:\/\//i.test(trimmed)) return trimmed;
-  return `https://${trimmed}`;
-};
-
 const getLocalWorkspace = (uid) => {
   if (!uid) return null;
   try {
@@ -111,9 +122,9 @@ const buildNewProf = (profData) => {
   };
 };
 
-const buildNewScholarship = (schData) => ({
+const buildNewScholarship = (schData) => normalizeScholarshipRecord({
   ...schData,
-  id: `s${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+  id: schData.id || `s${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
 });
 
 // --- INITIAL DATABASE SCHEMA (Fallbacks for new users) ---
@@ -123,11 +134,26 @@ const initialProfessors = [
 const initialUniversities = [{ id: 'u1', name: 'MIT', country: 'US' }];
 const initialCountries = [{ id: 'c1', name: 'US' }];
 const initialScholarships = [
-  { id: 's1', name: 'MEXT University Recommendation', provider: 'MEXT Japan', country: 'Japan', portalUrl: 'studyinjapan.go.jp', username: 'jarif_mext', password: 'encrypted_pass_123', resultDate: '2026-08-15', amount: 'Full Tuition + Stipend', status: 'Applied' }
+  normalizeScholarshipRecord({
+    id: 's1',
+    name: 'MEXT University Recommendation',
+    provider: 'MEXT Japan',
+    country: 'Japan',
+    portalUrl: 'https://www.studyinjapan.go.jp/en/planning/scholarships/',
+    officialUrl: 'https://www.studyinjapan.go.jp/en/planning/scholarships/',
+    username: 'applicant_mext',
+    password: '',
+    resultDate: '2027-05-15',
+    closingDate: '2027-05-15',
+    deadlineStatus: 'Upcoming',
+    amount: 'Full Tuition + Stipend',
+    fundingCoverage: 'Fully Funded',
+    degreeLevels: ["Master's", 'PhD'],
+    status: 'Saved',
+  })
 ];
 
 const KANBAN_COLUMNS = ['Lead', 'Draft Ready', 'Contacted', 'Follow-up 1', 'Replied', 'Accepted', 'Rejected'];
-const SCHOLARSHIP_STATUSES = ['Discovery', 'Drafting', 'Applied', 'Interview', 'Won', 'Rejected'];
 
 const RANKING_TIERS = [
   { value: '1–100', label: '1–100 (Elite / Hyper-Competitive)' },
@@ -157,11 +183,47 @@ const LANGUAGE_FILTERS = [
 ];
 
 const GLOBAL_COUNTRIES = [
-  'Germany', 'Japan', 'United States', 'United Kingdom', 'Canada',
-  'Australia', 'China', 'South Korea', 'Netherlands', 'Sweden',
-  'Switzerland', 'Finland', 'Singapore', 'Italy', 'France',
-  'Malaysia', 'Norway', 'Denmark', 'Austria', 'Belgium',
-  'Ireland', 'New Zealand', 'Taiwan', 'Saudi Arabia',
+  'United States', 'United Kingdom', 'Germany', 'Other European Countries',
+  'France', 'Netherlands', 'Sweden', 'Switzerland', 'Finland',
+  'Italy', 'Denmark', 'Norway', 'Austria', 'Belgium',
+  'Ireland', 'Spain', 'Portugal', 'Poland', 'Czech Republic', 'Hungary',
+  'Japan', 'Canada', 'Australia', 'China', 'South Korea',
+  'Singapore', 'New Zealand', 'Malaysia', 'Taiwan', 'Saudi Arabia',
+];
+
+const EMPTY_VAULT = {
+  fullName: '',
+  nationality: '',
+  residenceCountry: '',
+  currentStudyCountry: '',
+  highestQualification: '',
+  currentDegreeLevel: '',
+  academicDiscipline: '',
+  currentInstitution: '',
+  graduationYear: '',
+  cgpa: '',
+  targetDegree: '',
+  englishTestType: '',
+  englishScore: '',
+  standardizedTestType: '',
+  standardizedScore: '',
+  preferredDestinations: '',
+  fundingPreference: '',
+  ongoingResearch: '',
+  cvText: '',
+  sopText: '',
+  proposalText: '',
+  googleScholar: '',
+  github: '',
+  customLinks: [],
+};
+
+const getVaultRequirements = (vault = {}) => [
+  { key: 'fullName', label: 'Full Name', met: Boolean(vault.fullName?.trim()) },
+  { key: 'targetDegree', label: 'Target Degree (Bachelor, Master, MSc, or PhD)', met: Boolean(vault.targetDegree?.trim()) },
+  { key: 'cgpa', label: 'Current CGPA', met: Boolean(vault.cgpa?.trim()) },
+  { key: 'ongoingResearch', label: 'Ongoing Research / Interests', met: Boolean(vault.ongoingResearch?.trim()) },
+  { key: 'cvText', label: 'CV Text Summary (20+ chars)', met: Boolean(vault.cvText?.trim() && vault.cvText.trim().length >= 20) },
 ];
 
 // ==========================================
@@ -335,29 +397,25 @@ export default function App() {
   const [scholarships, setScholarships] = useState(() => {
     if (isFirebaseConfigured) return [];
     const localUser = getStoredLocalUser();
-    return getLocalWorkspace(localUser?.uid)?.scholarships || initialScholarships;
+    const rawList = getLocalWorkspace(localUser?.uid)?.scholarships || initialScholarships;
+    return rawList.map(normalizeScholarshipRecord);
   });
   const [vaultData, setVaultData] = useState(() => {
-    const fallback = { cvText: '', sopText: '', proposalText: '', ongoingResearch: 'Agentic Orchestration Layer (AOL)', cgpa: '3.75 / 4.00', targetDegree: 'PhD', googleScholar: '', github: '', customLinks: [] };
-    if (isFirebaseConfigured) return fallback;
+    if (isFirebaseConfigured) return { ...EMPTY_VAULT };
     const localUser = getStoredLocalUser();
-    return { ...fallback, ...(getLocalWorkspace(localUser?.uid)?.vaultData || {}) };
+    return { ...EMPTY_VAULT, ...(getLocalWorkspace(localUser?.uid)?.vaultData || {}) };
   });
 
   // UI Selection & Filter State
   const [selectedProf, setSelectedProf] = useState(null);
   const [selectedUni, setSelectedUni] = useState(null);
   const [selectedCountry, setSelectedCountry] = useState(null);
-  const [selectedScholarship, setSelectedScholarship] = useState(null);
   const [confirmDelete, setConfirmDelete] = useState(null);
   const [draggedProfId, setDraggedProfId] = useState(null);
-  const [showPasswordMap, setShowPasswordMap] = useState({});
   const [filterCountry, setFilterCountry] = useState('All');
   const [filterUni, setFilterUni] = useState('');
   const [uniSearch, setUniSearch] = useState('');
   const [uniCountryFilter, setUniCountryFilter] = useState('All');
-  const [scholarshipSearch, setScholarshipSearch] = useState('');
-  const [scholarshipStatusFilter, setScholarshipStatusFilter] = useState('All');
   const [crmModal, setCrmModal] = useState(null);
 
   // Form State
@@ -365,7 +423,7 @@ export default function App() {
   const [newUniName, setNewUniName] = useState('');
   const [newUniCountry, setNewUniCountry] = useState('');
   const [newCountryName, setNewCountryName] = useState('');
-  const [newScholarshipForm, setNewScholarshipForm] = useState({ name: '', provider: '', country: '', amount: '', portalUrl: '', username: '', password: '', resultDate: '', status: 'Discovery' });
+  const [newScholarshipForm, setNewScholarshipForm] = useState({ name: '', provider: '', country: '', amount: '', officialUrl: '', portalUrl: '', username: '', password: '', resultDate: '', status: 'Saved' });
 
   // Isolated AI & Persistent Draft State
   const [profAiQuery, setProfAiQuery] = useState('');
@@ -375,9 +433,10 @@ export default function App() {
   const [uniHubAiResults, setUniHubAiResults] = useState(null);
   const [isSearchingUniHubAI, setIsSearchingUniHubAI] = useState(false);
 
-  const [scholarshipAiQuery, setScholarshipAiQuery] = useState('');
-  const [scholarshipAiResults, setScholarshipAiResults] = useState(null);
-  const [isSearchingScholarshipAI, setIsSearchingScholarshipAI] = useState(false);
+  const [scholarshipDiscoveryState, setScholarshipDiscoveryState] = useState(null);
+  const [isDiscoveringScholarships, setIsDiscoveringScholarships] = useState(false);
+  const [isGeneratingScholarshipReadiness, setIsGeneratingScholarshipReadiness] = useState(false);
+  const [scholarshipReadinessError, setScholarshipReadinessError] = useState('');
 
   const [drafts, setDrafts] = useState(() => {
     if (isFirebaseConfigured) return {};
@@ -406,7 +465,7 @@ export default function App() {
   // Chat State
   const [chatInput, setChatInput] = useState('');
   const [isTyping, setIsTyping] = useState(false);
-  const [chatMessages, setChatMessages] = useState([{ role: 'assistant', text: "Commander, Dashboard and Cloud Sync are active. Awaiting your command." }]);
+  const [chatMessages, setChatMessages] = useState([{ role: 'assistant', text: "Dashboard and Cloud Sync are active. Ask me anything about your target universities, cold outreach, or funding strategy." }]);
 
   // ==========================================
   // CLOUD SYNC LOGIC (Firestore)
@@ -431,9 +490,9 @@ export default function App() {
           setProfessors(data.professors || initialProfessors);
           setTargetUniversities(data.targetUniversities || initialUniversities);
           setTargetCountries(data.targetCountries || initialCountries);
-          setScholarships(data.scholarships || initialScholarships);
+          setScholarships((data.scholarships || initialScholarships).map(normalizeScholarshipRecord));
           setDrafts(data.drafts || {});
-          if (data.vaultData) setVaultData(data.vaultData);
+          if (data.vaultData) setVaultData({ ...EMPTY_VAULT, ...data.vaultData });
           if (data.lastSync) setLastSyncedAt(data.lastSync);
           setSyncState('saved');
           return;
@@ -455,9 +514,9 @@ export default function App() {
           setProfessors(data.professors || initialProfessors);
           setTargetUniversities(data.targetUniversities || initialUniversities);
           setTargetCountries(data.targetCountries || initialCountries);
-          setScholarships(data.scholarships || initialScholarships);
+          setScholarships((data.scholarships || initialScholarships).map(normalizeScholarshipRecord));
           setDrafts(data.drafts || {});
-          if (data.vaultData) setVaultData(data.vaultData);
+          if (data.vaultData) setVaultData({ ...EMPTY_VAULT, ...data.vaultData });
           if (data.lastSync) setLastSyncedAt(data.lastSync);
           setSyncState('saved');
           return;
@@ -472,6 +531,7 @@ export default function App() {
     setTargetCountries(initialCountries);
     setScholarships(initialScholarships);
     setDrafts({});
+    setVaultData({ ...EMPTY_VAULT });
   };
 
   const persistWorkspaceNow = async () => {
@@ -598,6 +658,14 @@ export default function App() {
 
   const handleLogout = () => {
     setAuthView('landing');
+    setActiveTab('dashboard');
+    setVaultData({ ...EMPTY_VAULT });
+    setProfAiResults(null);
+    setUniHubAiResults(null);
+    setScholarshipDiscoveryState(null);
+    setScholarshipReadinessError('');
+    setUniScoutResults(null);
+    setChatMessages([{ role: 'assistant', text: "Dashboard and Cloud Sync are active. Ask me anything about your target universities, cold outreach, or funding strategy." }]);
     if (isFirebaseConfigured && auth) {
       signOut(auth);
     } else {
@@ -612,7 +680,12 @@ export default function App() {
     if (!prof.lastContactedDate) return false;
     return ((nowTs - prof.lastContactedDate) / (1000 * 60 * 60 * 24)) > 7;
   };
-  const togglePasswordVisibility = (id) => setShowPasswordMap(prev => ({ ...prev, [id]: !prev[id] }));
+
+  const vaultRequirements = getVaultRequirements(vaultData);
+  const missingVaultRequirements = vaultRequirements.filter((req) => !req.met);
+  const isVaultComplete = missingVaultRequirements.length === 0;
+  const scholarshipProfileRequirements = getScholarshipProfileRequirements(vaultData);
+  const missingScholarshipRequirements = scholarshipProfileRequirements.filter((req) => !req.met);
 
   // --- DATA MODIFICATION (EDITABLE & DELETABLE ENTITIES) ---
   const handleProfUpdate = (profId, field, value) => {
@@ -654,30 +727,36 @@ export default function App() {
     setConfirmDelete(null);
   };
 
-  const handleScholarshipUpdate = (schId, field, value) => {
-    setScholarships(prev => prev.map(s => s.id === schId ? { ...s, [field]: value } : s));
-    if (selectedScholarship?.id === schId) setSelectedScholarship(prev => ({ ...prev, [field]: value }));
+  const handleUpdateScholarshipField = (schId, field, value) => {
+    setScholarships((prev) =>
+      prev.map((s) => (s.id === schId ? normalizeScholarshipRecord({ ...s, [field]: value }) : s))
+    );
+  };
+
+  const handleToggleScholarshipFavorite = (schId) => {
+    setScholarships((prev) =>
+      prev.map((s) => (s.id === schId ? { ...s, isFavorite: !s.isFavorite } : s))
+    );
   };
 
   const handleDeleteScholarship = (schId) => {
-    setScholarships(prev => prev.filter(s => s.id !== schId));
-    if (selectedScholarship?.id === schId) setSelectedScholarship(null);
+    setScholarships((prev) => prev.filter((s) => s.id !== schId));
     setConfirmDelete(null);
   };
 
   const handleVaultChange = (field, value) => {
-    setVaultData(prev => ({ ...prev, [field]: value }));
+    setVaultData((prev) => ({ ...prev, [field]: value }));
   };
 
   const executeAddProf = (profData) => {
     const newProf = buildNewProf(profData);
-    setProfessors(prev => [...prev, newProf]);
+    setProfessors((prev) => [...prev, newProf]);
 
-    if (newProf.country && !targetCountries.find(c => c.name.toLowerCase() === newProf.country.toLowerCase())) {
-      setTargetCountries(prev => [...prev, { id: `c${Date.now()}`, name: newProf.country }]);
+    if (newProf.country && !targetCountries.find((c) => c.name.toLowerCase() === newProf.country.toLowerCase())) {
+      setTargetCountries((prev) => [...prev, { id: `c${Date.now()}`, name: newProf.country }]);
     }
-    if (newProf.university && !targetUniversities.find(u => u.name.toLowerCase() === newProf.university.toLowerCase())) {
-      setTargetUniversities(prev => [...prev, { id: `u${Date.now()}`, name: newProf.university, country: newProf.country }]);
+    if (newProf.university && !targetUniversities.find((u) => u.name.toLowerCase() === newProf.university.toLowerCase())) {
+      setTargetUniversities((prev) => [...prev, { id: `u${Date.now()}`, name: newProf.university, country: newProf.country }]);
     }
   };
 
@@ -688,20 +767,64 @@ export default function App() {
     setCrmModal(null);
   };
 
-  const executeAddScholarship = (schData) => {
-    const newSch = buildNewScholarship(schData);
-    setScholarships(prev => [...prev, newSch]);
+  const handleSaveDiscoveredScholarship = (schData, initialStage = 'Saved') => {
+    const normalizedName = (schData?.name || '').trim().toLowerCase();
+    const existing = scholarships.find(
+      (s) => s.id === schData?.id || (normalizedName && s.name?.trim().toLowerCase() === normalizedName)
+    );
+    const stage = normalizeScholarshipStatus(initialStage);
+
+    if (existing) {
+      const updated = normalizeScholarshipRecord({
+        ...existing,
+        ...schData,
+        id: existing.id,
+        status: initialStage !== 'Saved' ? stage : existing.status,
+        isFavorite: schData.isFavorite !== undefined ? schData.isFavorite : existing.isFavorite,
+      });
+      setScholarships((prev) => prev.map((s) => (s.id === existing.id ? updated : s)));
+      return updated;
+    }
+
+    const isoDateMatch = typeof schData?.closingDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(schData.closingDate.trim());
+    const created = buildNewScholarship({
+      ...schData,
+      id: `s${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      status: stage,
+      resultDate: schData?.resultDate || (isoDateMatch ? schData.closingDate.trim() : ''),
+      amount: schData?.amount || schData?.fundingCoverage || '',
+      portalUrl: schData?.portalUrl || schData?.officialUrl || '',
+      officialUrl: schData?.officialUrl || schData?.portalUrl || '',
+    });
+    setScholarships((prev) => [...prev, created]);
+    return created;
   };
 
   const handleManualAddScholarship = (e) => {
     e.preventDefault();
-    executeAddScholarship(newScholarshipForm);
-    setNewScholarshipForm({ name: '', provider: '', country: '', amount: '', portalUrl: '', username: '', password: '', resultDate: '', status: 'Discovery' });
+    handleSaveDiscoveredScholarship(
+      {
+        ...newScholarshipForm,
+        officialUrl: newScholarshipForm.officialUrl || newScholarshipForm.portalUrl,
+        portalUrl: newScholarshipForm.portalUrl || newScholarshipForm.officialUrl,
+        fundingCoverage: newScholarshipForm.amount,
+        closingDate: newScholarshipForm.resultDate,
+        grounded: false,
+      },
+      newScholarshipForm.status || 'Saved'
+    );
+    setNewScholarshipForm({ name: '', provider: '', country: '', amount: '', officialUrl: '', portalUrl: '', username: '', password: '', resultDate: '', status: 'Saved' });
     setCrmModal(null);
   };
 
   // --- AI DISCOVERY ENGINES (Isolated per Feature) ---
   const runProfDiscovery = async (universityName = null, departmentName = null, target = 'modal', queryOverride = null) => {
+    if (!isVaultComplete) {
+      if (target === 'hub') {
+        setUniHubAiResults('VAULT_INCOMPLETE');
+      }
+      return;
+    }
     const queryText = queryOverride !== null ? queryOverride : profAiQuery;
     if (!universityName && !queryText.trim()) return;
 
@@ -714,7 +837,9 @@ export default function App() {
     }
 
     const systemPrompt = "You are a JSON API. Respond ONLY with a valid JSON array of objects. No markdown, no introductory text.";
-    let prompt = `I am a prospective ${vaultData.targetDegree || 'PhD'} student researching ${vaultData.ongoingResearch}. Suggest 3 highly relevant professors. 
+    const cvSnippet = (vaultData.cvText || '').trim().slice(0, 500);
+    const proposalSnippet = (vaultData.proposalText || '').trim().slice(0, 300);
+    let prompt = `I am a prospective ${vaultData.targetDegree || 'graduate'} student (CGPA: ${vaultData.cgpa || 'N/A'}) researching ${vaultData.ongoingResearch}. ${cvSnippet ? `CV summary: ${cvSnippet}. ` : ''}${proposalSnippet ? `Research proposal context: ${proposalSnippet}. ` : ''}Suggest 3 highly relevant professors matching this background.
     Format STRICTLY as a JSON array with these exact keys: "name", "university", "department", "country", "latestPaper", "matchReason", "researchTags" (this must be an array of strings). `;
 
     if (universityName) {
@@ -738,6 +863,7 @@ export default function App() {
   };
 
   const searchUniversityAI = async (forceRefresh = false) => {
+    if (!isVaultComplete) return;
     if (!uniScoutFilters.country?.trim() || !uniScoutFilters.subject?.trim()) return;
     const user = isFirebaseConfigured ? auth?.currentUser : getStoredLocalUser();
     if (!user) {
@@ -827,20 +953,174 @@ export default function App() {
     runProfDiscovery(uni.name, uni.department, 'modal', queryLabel);
   };
 
-  const runScholarshipDiscovery = async () => {
-    if (!scholarshipAiQuery.trim()) return;
-    setIsSearchingScholarshipAI(true);
-    setScholarshipAiResults(null);
+  const buildVaultProfilePayload = () => ({
+    fullName: vaultData.fullName || '',
+    nationality: vaultData.nationality || '',
+    residenceCountry: vaultData.residenceCountry || '',
+    currentStudyCountry: vaultData.currentStudyCountry || '',
+    highestQualification: vaultData.highestQualification || '',
+    currentDegreeLevel: vaultData.currentDegreeLevel || '',
+    academicDiscipline: vaultData.academicDiscipline || '',
+    currentInstitution: vaultData.currentInstitution || '',
+    graduationYear: vaultData.graduationYear || '',
+    cgpa: vaultData.cgpa || '',
+    targetDegree: vaultData.targetDegree || '',
+    englishTestType: vaultData.englishTestType || '',
+    englishScore: vaultData.englishScore || '',
+    standardizedTestType: vaultData.standardizedTestType || '',
+    standardizedScore: vaultData.standardizedScore || '',
+    preferredDestinations: vaultData.preferredDestinations || '',
+    fundingPreference: vaultData.fundingPreference || '',
+    ongoingResearch: vaultData.ongoingResearch || '',
+    cvSummary: (vaultData.cvText || '').trim().slice(0, 700),
+  });
 
-    const systemPrompt = "You are a JSON API. Respond ONLY with a valid JSON array of objects. No markdown, no introductory text.";
-    const prompt = `I am researching ${vaultData.ongoingResearch}. My query is: "${scholarshipAiQuery}". 
-    Suggest 3 highly relevant academic scholarships, grants, or fellowships.
-    Format STRICTLY as a JSON array with these exact keys: "name", "provider", "country", "amount", "deadline" (approximate date string), "matchReason".`;
+  const runScholarshipDiscovery = async ({ query = '', filters = {}, forceRefresh = false } = {}) => {
+    if (missingScholarshipRequirements.length > 0) return;
+    const user = isFirebaseConfigured ? auth?.currentUser : getStoredLocalUser();
+    if (!user) {
+      setScholarshipDiscoveryState({ error: 'Authentication required. Please sign in again.' });
+      return;
+    }
 
-    const result = await fetchFromGemini(prompt, systemPrompt);
-    const parsed = extractJSON(result);
-    setScholarshipAiResults(parsed || result);
-    setIsSearchingScholarshipAI(false);
+    setIsDiscoveringScholarships(true);
+    setScholarshipDiscoveryState(null);
+
+    try {
+      const response = await fetch('/api/generate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'scholarship_scout',
+          uid: user.uid,
+          query,
+          filters,
+          forceRefresh,
+          profile: buildVaultProfilePayload(),
+        }),
+      });
+
+      const data = await response.json();
+
+      if (response.status === 403 && data.error === 'LIMIT_REACHED') {
+        setScholarshipDiscoveryState({
+          error: 'Weekly free search limit reached. Upgrade to Pro for unlimited live-verified scholarship searches.',
+        });
+        return;
+      }
+
+      if (!response.ok) {
+        throw new Error(data.message || data.error || 'Scholarship discovery failed.');
+      }
+
+      setScholarshipDiscoveryState({
+        counselorBrief: data.counselorBrief || null,
+        scholarships: (data.scholarships || []).map(normalizeScholarshipRecord),
+        sources: data.sources || [],
+        cached: Boolean(data.cached),
+        grounded: data.grounded !== false,
+        modelUsed: data.modelUsed || 'gemini-4-hydrogen',
+        lastVerifiedAt: data.cachedAt || data.lastVerifiedAt || null,
+      });
+    } catch (err) {
+      setScholarshipDiscoveryState({
+        error: err.message || 'Could not reach the scholarship discovery engine.',
+      });
+    } finally {
+      setIsDiscoveringScholarships(false);
+    }
+  };
+
+  const askScholarshipCounselor = async ({ question, history = [], scholarships: contextScholarships = [] }) => {
+    const user = isFirebaseConfigured ? auth?.currentUser : getStoredLocalUser();
+    if (!user) {
+      throw new Error('Authentication required. Please sign in again.');
+    }
+
+    const response = await fetch('/api/generate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        action: 'scholarship_counselor',
+        uid: user.uid,
+        question,
+        history,
+        scholarships: contextScholarships,
+        profile: buildVaultProfilePayload(),
+      }),
+    });
+
+    const data = await response.json();
+    if (response.status === 403 && data.error === 'LIMIT_REACHED') {
+      throw new Error('Weekly free AI limit reached. Upgrade to Pro for unlimited counselor guidance.');
+    }
+    if (!response.ok) {
+      throw new Error(data.message || data.error || 'Counselor request failed.');
+    }
+    return data.answer;
+  };
+
+  const handleGenerateScholarshipReadiness = async (scholarship) => {
+    if (!scholarship?.name) return;
+    const user = isFirebaseConfigured ? auth?.currentUser : getStoredLocalUser();
+    if (!user) {
+      setScholarshipReadinessError('Authentication required. Please sign in again.');
+      return;
+    }
+
+    setIsGeneratingScholarshipReadiness(true);
+    setScholarshipReadinessError('');
+
+    try {
+      const response = await fetch('/api/generate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'scholarship_readiness',
+          uid: user.uid,
+          scholarship,
+          profile: buildVaultProfilePayload(),
+        }),
+      });
+
+      const data = await response.json();
+
+      if (response.status === 403 && data.error === 'LIMIT_REACHED') {
+        setScholarshipReadinessError('Weekly free AI limit reached. Upgrade to Pro for unlimited readiness coaching.');
+        return;
+      }
+
+      if (!response.ok) {
+        throw new Error(data.message || data.error || 'Could not generate readiness checklist.');
+      }
+
+      setScholarships((prev) =>
+        prev.map((item) => {
+          if (item.id !== scholarship.id) return item;
+          const existingMap = new Map(
+            (item.checklistItems || []).map((c) => [c.label?.toLowerCase(), Boolean(c.completed)])
+          );
+          const mergedChecklist = (data.documentChecklist || []).map((entry) => ({
+            ...entry,
+            completed: existingMap.get(entry.label?.toLowerCase()) ?? Boolean(entry.completed),
+          }));
+          return normalizeScholarshipRecord({
+            ...item,
+            checklistItems: mergedChecklist,
+            aiReadinessAdvice: {
+              eligibilityExplanation: data.eligibilityExplanation || '',
+              missingQualifications: data.missingQualifications || [],
+              readinessTips: data.readinessTips || [],
+              generatedAt: data.generatedAt || new Date().toISOString(),
+            },
+          });
+        })
+      );
+    } catch (err) {
+      setScholarshipReadinessError(err.message || 'Failed to generate AI readiness breakdown.');
+    } finally {
+      setIsGeneratingScholarshipReadiness(false);
+    }
   };
 
   const handleGenerateDraft = async (profId) => {
@@ -855,7 +1135,8 @@ export default function App() {
     else if (prof.country === 'China') prompt += " Mention I am applying for the CSC Type B Scholarship.";
     else if (prof.country === 'US') prompt += " Mention my interest in securing a Graduate Research Assistantship (GRA).";
 
-    prompt += " Conclude by asking for a brief 10-minute virtual chat next week. Sign off as 'Commander Jarif'.";
+    const signOffName = (vaultData.fullName || '').trim() || currentUser?.displayName || (currentUser?.email ? currentUser.email.split('@')[0] : 'Applicant');
+    prompt += ` Conclude by asking for a brief 10-minute virtual chat next week. Sign off as '${signOffName}'.`;
 
     const draftText = await fetchFromGemini(prompt, systemPrompt);
     setDrafts(prev => ({ ...prev, [profId]: draftText }));
@@ -878,11 +1159,14 @@ export default function App() {
   const handleSendMessage = async (e) => {
     e.preventDefault();
     if (!chatInput.trim()) return;
-    setChatMessages(prev => [...prev, { role: 'user', text: chatInput }]);
+    const currentMessage = chatInput;
+    setChatMessages(prev => [...prev, { role: 'user', text: currentMessage }]);
     setChatInput('');
     setIsTyping(true);
-    const context = chatMessages.map(m => `${m.role === 'user' ? 'Jarif' : 'AI'}: ${m.text}`).join('\n');
-    const aiResponse = await fetchFromGemini(`History:\n${context}\n\nJarif: ${chatInput}\nAI:`, "You are ScholarBridge AI CRM. Act as an academic advisor.");
+    const applicantName = (vaultData.fullName || '').trim();
+    const context = chatMessages.map(m => `${m.role === 'user' ? 'User' : 'AI'}: ${m.text}`).join('\n');
+    const systemPrompt = `You are ScholarBridge AI Co-Pilot, an academic outreach and admissions advisor. ${applicantName ? `The user's name is ${applicantName}.` : 'Do not assume or invent a personal name for the user; greet them warmly without using a placeholder name.'} Tailor advice to their profile when available (Degree: ${vaultData.targetDegree || 'unspecified'}, CGPA: ${vaultData.cgpa || 'unspecified'}, Research: ${vaultData.ongoingResearch || 'unspecified'}).`;
+    const aiResponse = await fetchFromGemini(`History:\n${context}\n\nUser: ${currentMessage}\nAI:`, systemPrompt);
     setChatMessages(prev => [...prev, { role: 'assistant', text: aiResponse }]);
     setIsTyping(false);
   };
@@ -894,7 +1178,17 @@ export default function App() {
     const replied = professors.filter(p => ['Replied', 'Accepted'].includes(p.statusPhase)).length;
     const followUps = professors.filter(p => isNeedsFollowUp(p)).length;
     const awaiting = contacted - replied - followUps;
-    const activeSchols = scholarships.filter(s => ['Drafting', 'Applied', 'Interview'].includes(s.status)).length;
+    const activeSchols = scholarships.filter(
+      (s) =>
+        !isScholarshipClosed(s, nowTs) &&
+        ['Planning to Apply', 'Preparing Documents', 'Application Submitted'].includes(
+          normalizeScholarshipStatus(s.status)
+        )
+    ).length;
+    const urgentScholarships = scholarships
+      .filter((s) => !isScholarshipClosed(s, nowTs))
+      .map((s) => ({ sch: s, info: getDeadlineReminderInfo(s, nowTs) }))
+      .filter(({ info }) => info.type === 'urgent');
 
     const replyPct = contacted > 0 ? ((replied / contacted) * 100) : 0;
     const followUpPct = contacted > 0 ? ((followUps / contacted) * 100) : 0;
@@ -904,30 +1198,53 @@ export default function App() {
       <div className="space-y-6 animate-in fade-in duration-500">
         <h2 className="text-2xl font-bold text-slate-100">Command Center</h2>
 
+        {urgentScholarships.length > 0 && (
+          <div className="bg-amber-500/10 border border-amber-500/30 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-start gap-3">
+              <Bell size={18} className="text-amber-400 shrink-0 mt-0.5" />
+              <div className="text-xs">
+                <p className="font-bold text-amber-200">
+                  {urgentScholarships.length} Scholarship Deadline{urgentScholarships.length > 1 ? 's' : ''} Closing Within 14 Days
+                </p>
+                <p className="text-slate-300 mt-0.5">
+                  {urgentScholarships.slice(0, 2).map(({ sch, info }) => `${sch.name} (${info.label})`).join(' · ')}
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setActiveTab('scholarships')}
+              className="text-xs font-bold text-amber-300 hover:text-amber-200 flex items-center whitespace-nowrap shrink-0"
+            >
+              Open Scholarships <ChevronRight size={14} className="ml-1" />
+            </button>
+          </div>
+        )}
+
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
           <div className="bg-slate-900 p-5 rounded-xl border border-slate-800 shadow-lg flex items-center space-x-4">
             <div className="p-3 bg-blue-500/10 text-blue-400 rounded-lg shrink-0"><Send size={24} /></div>
-            <div><p className="text-sm text-slate-400 font-medium">Emails Sent</p><p className="text-2xl font-bold text-slate-100">{contacted}</p></div>
+            <div><p className="text-sm text-slate-400 font-medium">Emails Sent</p><p className="text-2xl font-bold text-slate-100 tabular-nums">{contacted}</p></div>
           </div>
           <div className="bg-slate-900 p-5 rounded-xl border border-slate-800 shadow-lg flex items-center space-x-4">
             <div className="p-3 bg-emerald-500/10 text-emerald-400 rounded-lg shrink-0"><CheckCircle size={24} /></div>
-            <div><p className="text-sm text-slate-400 font-medium">Replies</p><p className="text-2xl font-bold text-slate-100">{replied}</p></div>
+            <div><p className="text-sm text-slate-400 font-medium">Replies</p><p className="text-2xl font-bold text-slate-100 tabular-nums">{replied}</p></div>
           </div>
           <div className="bg-slate-900 p-5 rounded-xl border border-slate-800 shadow-lg flex items-center space-x-4">
             <div className="p-3 bg-amber-500/10 text-amber-400 rounded-lg shrink-0"><Clock size={24} /></div>
-            <div><p className="text-sm text-slate-400 font-medium">Follow-ups Needed</p><p className="text-2xl font-bold text-slate-100">{followUps}</p></div>
+            <div><p className="text-sm text-slate-400 font-medium">Follow-ups Needed</p><p className="text-2xl font-bold text-slate-100 tabular-nums">{followUps}</p></div>
           </div>
           <div className="bg-slate-900 p-5 rounded-xl border border-slate-800 shadow-lg flex items-center space-x-4">
             <div className="p-3 bg-purple-500/10 text-purple-400 rounded-lg shrink-0"><TrendingUp size={24} /></div>
-            <div><p className="text-sm text-slate-400 font-medium">Reply Rate</p><p className="text-2xl font-bold text-slate-100">{replyPct.toFixed(1)}%</p></div>
+            <div><p className="text-sm text-slate-400 font-medium">Reply Rate</p><p className="text-2xl font-bold text-slate-100 tabular-nums">{replyPct.toFixed(1)}%</p></div>
           </div>
           <div className="bg-slate-900 p-5 rounded-xl border border-slate-800 shadow-lg flex items-center space-x-4">
             <div className="p-3 bg-indigo-500/10 text-indigo-400 rounded-lg shrink-0"><User size={24} /></div>
-            <div><p className="text-sm text-slate-400 font-medium">Total Prof Leads</p><p className="text-2xl font-bold text-slate-100">{totalLeads}</p></div>
+            <div><p className="text-sm text-slate-400 font-medium">Total Prof Leads</p><p className="text-2xl font-bold text-slate-100 tabular-nums">{totalLeads}</p></div>
           </div>
           <div className="bg-slate-900 p-5 rounded-xl border border-slate-800 shadow-lg flex items-center space-x-4">
             <div className="p-3 bg-pink-500/10 text-pink-400 rounded-lg shrink-0"><GraduationCap size={24} /></div>
-            <div><p className="text-sm text-slate-400 font-medium">Active Scholarships</p><p className="text-2xl font-bold text-slate-100">{activeSchols}</p></div>
+            <div><p className="text-sm text-slate-400 font-medium">Active Scholarships</p><p className="text-2xl font-bold text-slate-100 tabular-nums">{activeSchols}</p></div>
           </div>
         </div>
 
@@ -1006,95 +1323,6 @@ export default function App() {
               </div>
             </div>
           ))}
-        </div>
-      </div>
-    );
-  };
-
-  const renderScholarships = () => {
-    const filteredScholarships = scholarships.filter((s) => {
-      const matchesStatus = scholarshipStatusFilter === 'All' || s.status === scholarshipStatusFilter;
-      const q = scholarshipSearch.trim().toLowerCase();
-      const matchesQuery =
-        !q ||
-        s.name?.toLowerCase().includes(q) ||
-        s.provider?.toLowerCase().includes(q) ||
-        s.country?.toLowerCase().includes(q);
-      return matchesStatus && matchesQuery;
-    });
-
-    return (
-      <div className="space-y-6 animate-in fade-in duration-500 max-w-6xl pb-12">
-        <div className="flex flex-col lg:flex-row justify-between items-start lg:items-center mb-4 space-y-4 lg:space-y-0">
-          <div><h2 className="text-2xl font-bold text-slate-100">Scholarship Vault</h2><p className="text-sm text-slate-400">Track grants, credentials, and portals.</p></div>
-          <div className="flex flex-wrap gap-2">
-            <button onClick={() => setCrmModal('addScholarship')} className="bg-slate-800 hover:bg-slate-700 border border-slate-700 text-white px-3 py-2 rounded-lg text-sm font-bold flex items-center transition-colors"><Plus size={16} className="mr-2 text-emerald-400" /> Add Scholarship (Manual)</button>
-            <button onClick={() => setCrmModal('findScholarship')} className="bg-indigo-600 hover:bg-indigo-500 text-white px-3 py-2 rounded-lg text-sm font-bold flex items-center transition-colors shadow-lg shadow-indigo-500/20"><Search size={16} className="mr-2" /> Find Scholarship (AI)</button>
-          </div>
-        </div>
-
-        <div className="flex flex-col sm:flex-row gap-3">
-          <div className="relative flex-1 sm:max-w-sm">
-            <Search className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-500" size={16} />
-            <input
-              type="text"
-              placeholder="Search scholarships, providers, countries..."
-              value={scholarshipSearch}
-              onChange={(e) => setScholarshipSearch(e.target.value)}
-              className="w-full bg-slate-900 border border-slate-700 text-slate-200 text-sm rounded-lg pl-9 pr-3 py-2.5 outline-none focus:border-indigo-500"
-            />
-          </div>
-          <select
-            value={scholarshipStatusFilter}
-            onChange={(e) => setScholarshipStatusFilter(e.target.value)}
-            className="bg-slate-900 border border-slate-700 text-slate-200 text-sm rounded-lg px-3 py-2.5 outline-none focus:border-indigo-500 cursor-pointer"
-          >
-            <option value="All">All Statuses</option>
-            {SCHOLARSHIP_STATUSES.map(st => <option key={st} value={st}>{st}</option>)}
-          </select>
-        </div>
-
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-          {filteredScholarships.map(s => {
-            const portalHref = normalizeExternalUrl(s.portalUrl);
-            return (
-              <div key={s.id} onClick={() => { setSelectedScholarship(s); setConfirmDelete(null); }} className="bg-slate-900 border border-slate-800 rounded-xl overflow-hidden shadow-lg flex flex-col cursor-pointer hover:border-indigo-500 transition-all">
-                <div className="p-5 border-b border-slate-800 flex justify-between items-start bg-slate-900/50 gap-3">
-                  <div>
-                    <h3 className="font-bold text-lg text-slate-100 mb-1">{s.name}</h3>
-                    <p className="text-sm text-slate-400">{s.provider || 'Provider not set'}</p>
-                    <div className="flex flex-wrap items-center gap-2 mt-3">
-                      <span className="inline-flex items-center text-xs font-medium bg-slate-800 text-slate-300 px-2 py-1 rounded"><Globe size={12} className="mr-1" /> {s.country}</span>
-                      {portalHref && (
-                        <a
-                          href={portalHref}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          onClick={(e) => e.stopPropagation()}
-                          className="inline-flex items-center text-xs font-semibold text-indigo-400 hover:text-indigo-300 bg-indigo-500/10 px-2 py-1 rounded border border-indigo-500/20"
-                        >
-                          Open Portal <ExternalLink size={11} className="ml-1" />
-                        </a>
-                      )}
-                    </div>
-                  </div>
-                  <div className="text-right shrink-0">
-                    <span className={`text-xs font-bold px-2 py-1 rounded-full ${s.status === 'Won' ? 'bg-emerald-500/20 text-emerald-400' : s.status === 'Rejected' ? 'bg-rose-500/20 text-rose-400' : 'bg-indigo-500/20 text-indigo-400'}`}>{s.status}</span>
-                    <p className="text-sm font-bold text-slate-300 flex items-center mt-3 justify-end tabular-nums"><Calendar size={14} className="mr-1" /> {s.resultDate || 'TBD'}</p>
-                  </div>
-                </div>
-                <div className="p-5 bg-slate-950 flex-1 flex justify-between items-center">
-                  <div><p className="text-[10px] text-slate-500 uppercase font-bold mb-1">Amount</p><p className="text-sm text-emerald-400 font-bold">{s.amount || 'Variable'}</p></div>
-                  <div className="text-indigo-400 text-xs font-bold flex items-center">Edit / View Details <ChevronRight size={14} className="ml-1" /></div>
-                </div>
-              </div>
-            );
-          })}
-          {filteredScholarships.length === 0 && (
-            <div className="col-span-full bg-slate-900 border border-slate-800 rounded-xl p-8 text-center text-sm text-slate-400">
-              No scholarships match your current search or filter.
-            </div>
-          )}
         </div>
       </div>
     );
@@ -1262,7 +1490,25 @@ export default function App() {
               </div>
             </div>
 
-            {uniHubAiResults && (
+            {uniHubAiResults === 'VAULT_INCOMPLETE' ? (
+              <div className="bg-amber-500/10 border border-amber-500/30 p-5 rounded-xl mb-8 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                <div>
+                  <h3 className="text-amber-300 font-bold text-sm flex items-center mb-1">
+                    <Lock size={16} className="mr-2 shrink-0" /> Complete Your Document Vault First
+                  </h3>
+                  <p className="text-xs text-slate-300">
+                    Add your {missingVaultRequirements.map((r) => r.label).join(', ')} in Document Vault so Gemini can match professors accurately.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('vault')}
+                  className="bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold px-4 py-2 rounded-lg text-xs whitespace-nowrap shrink-0 flex items-center"
+                >
+                  Go to Document Vault <ArrowRight size={14} className="ml-1.5" />
+                </button>
+              </div>
+            ) : uniHubAiResults && (
               <div className="bg-slate-950 border border-indigo-500/30 p-5 rounded-lg mb-8">
                 <h3 className="text-indigo-400 font-bold mb-4 flex items-center"><BrainCircuit size={18} className="mr-2" /> AI Lead Generation (Duplicates Excluded)</h3>
                 {Array.isArray(uniHubAiResults) ? (
@@ -1308,10 +1554,30 @@ export default function App() {
 
       {!selectedCountry ? (
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-6">
-          <div className="bg-slate-900 border border-slate-800 border-dashed rounded-xl p-6 flex flex-col items-center justify-center text-center space-y-4 hover:border-indigo-500 transition-colors">
+          <div className="bg-slate-900 border border-slate-800 border-dashed rounded-xl p-6 flex flex-col items-center justify-center text-center space-y-3 hover:border-indigo-500 transition-colors">
             <Globe size={24} className="text-purple-400" /><h3 className="font-bold text-slate-200">Track New Region</h3>
-            <input type="text" placeholder="e.g. Germany" value={newCountryName || ''} onChange={(e) => setNewCountryName(e.target.value)} className="w-full bg-slate-950 border border-slate-700 rounded p-2 text-sm text-slate-200 focus:border-indigo-500 outline-none text-center" />
-            <button onClick={() => { if (newCountryName) { setTargetCountries([...targetCountries, { id: `c${Date.now()}`, name: newCountryName }]); setNewCountryName(''); } }} className="bg-indigo-600 text-white w-full py-2 rounded-lg font-bold text-sm hover:bg-indigo-500">Track Country</button>
+            <select
+              aria-label="Select country from dropdown"
+              value=""
+              onChange={(e) => {
+                const chosen = e.target.value;
+                if (chosen && !targetCountries.some((c) => c.name.toLowerCase() === chosen.toLowerCase())) {
+                  setTargetCountries((prev) => [...prev, { id: `c${Date.now()}`, name: chosen }]);
+                }
+              }}
+              className="w-full bg-slate-950 border border-slate-700 rounded p-2 text-sm text-slate-200 focus:border-indigo-500 outline-none"
+            >
+              <option value="">Choose country / region...</option>
+              {DESTINATION_GROUPS.map((group) => (
+                <optgroup key={group.label} label={group.label}>
+                  {group.options.map((countryName) => (
+                    <option key={countryName} value={countryName}>{countryName}</option>
+                  ))}
+                </optgroup>
+              ))}
+            </select>
+            <input type="text" placeholder="Or type custom region..." value={newCountryName || ''} onChange={(e) => setNewCountryName(e.target.value)} className="w-full bg-slate-950 border border-slate-700 rounded p-2 text-sm text-slate-200 focus:border-indigo-500 outline-none text-center" />
+            <button onClick={() => { if (newCountryName.trim() && !targetCountries.some((c) => c.name.toLowerCase() === newCountryName.trim().toLowerCase())) { setTargetCountries([...targetCountries, { id: `c${Date.now()}`, name: newCountryName.trim() }]); setNewCountryName(''); } }} className="bg-indigo-600 text-white w-full py-2 rounded-lg font-bold text-sm hover:bg-indigo-500">Track Country</button>
           </div>
 
           {targetCountries.map(country => {
@@ -1371,6 +1637,9 @@ export default function App() {
   );
 
   const renderVault = () => {
+    const completedCount = vaultRequirements.filter((r) => r.met).length;
+    const scholarshipCompletedCount = scholarshipProfileRequirements.filter((r) => r.met).length;
+    const isScholarshipProfileReady = missingScholarshipRequirements.length === 0;
     const syncLabel =
       syncState === 'saving'
         ? 'Saving...'
@@ -1381,9 +1650,9 @@ export default function App() {
             : 'Save & Sync Now';
 
     return (
-      <div className="space-y-6 animate-in fade-in duration-500 max-w-5xl pb-12">
-        <div className="flex flex-col md:flex-row justify-between md:items-end gap-4 mb-6">
-          <div><h2 className="text-2xl font-bold text-slate-100">Document Vault</h2><p className="text-slate-400 mt-1">Provide your context. Gemini uses this secure vault to deeply personalize drafts.</p></div>
+      <div className="space-y-6 animate-in fade-in duration-500 max-w-6xl pb-12">
+        <div className="flex flex-col md:flex-row justify-between md:items-end gap-4 mb-2">
+          <div><h2 className="text-2xl font-bold text-slate-100">Document Vault</h2><p className="text-slate-400 mt-1">Provide your context once. ScholarBridge syncs this profile across Professor Finder, University Scout, and Scholarship Eligibility Matching.</p></div>
           <button
             type="button"
             onClick={persistWorkspaceNow}
@@ -1399,55 +1668,417 @@ export default function App() {
           </button>
         </div>
 
-      <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-        <div className="lg:col-span-2 space-y-6">
-          <div className="bg-slate-900 border border-slate-800 p-6 rounded-xl shadow-lg">
-            <h3 className="font-bold text-slate-200 mb-4 flex items-center"><FileText size={18} className="mr-2 text-indigo-400" /> Raw CV Text Dump</h3>
-            <textarea value={vaultData.cvText || ''} onChange={(e) => handleVaultChange('cvText', e.target.value)} placeholder="Paste your entire CV text here. The AI will parse it instantly..." className="w-full h-40 bg-slate-950 border border-slate-800 rounded-lg p-4 text-sm text-slate-300 focus:outline-none focus:border-indigo-500 resize-none font-mono" />
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          <div className={`rounded-xl border p-4 flex items-center justify-between gap-3 ${
+            isVaultComplete
+              ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-200'
+              : 'bg-amber-500/10 border-amber-500/30 text-amber-200'
+          }`}>
+            <div className="flex items-start gap-3">
+              {isVaultComplete ? <CheckCircle size={18} className="text-emerald-400 shrink-0 mt-0.5" /> : <AlertTriangle size={18} className="text-amber-400 shrink-0 mt-0.5" />}
+              <div className="text-xs space-y-1">
+                <p className="font-bold text-sm">
+                  {isVaultComplete
+                    ? 'Professor & University Search Unlocked'
+                    : `Core Vault (${completedCount}/${vaultRequirements.length}) Needed for AI Search`}
+                </p>
+                {!isVaultComplete && (
+                  <p className="text-amber-200/80">
+                    Missing: {missingVaultRequirements.map((r) => r.label).join(' · ')}
+                  </p>
+                )}
+              </div>
+            </div>
+            <span className="text-xs font-bold tabular-nums px-2.5 py-1 rounded bg-slate-950/60 border border-white/10 shrink-0">
+              {completedCount} / {vaultRequirements.length}
+            </span>
           </div>
-          <div className="bg-slate-900 border border-slate-800 p-6 rounded-xl shadow-lg">
-            <h3 className="font-bold text-slate-200 mb-4 flex items-center"><PenTool size={18} className="mr-2 text-indigo-400" /> Statement of Purpose (SOP)</h3>
-            <textarea value={vaultData.sopText || ''} onChange={(e) => handleVaultChange('sopText', e.target.value)} placeholder="Paste your SOP draft here..." className="w-full h-32 bg-slate-950 border border-slate-800 rounded-lg p-4 text-sm text-slate-300 focus:outline-none focus:border-indigo-500 resize-none font-mono" />
-          </div>
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-            <div className="bg-slate-900 border border-slate-800 p-6 rounded-xl shadow-lg"><h3 className="font-bold text-slate-200 mb-4 text-sm flex items-center"><BrainCircuit size={16} className="mr-2 text-indigo-400" /> Research Proposal</h3><textarea value={vaultData.proposalText || ''} onChange={(e) => handleVaultChange('proposalText', e.target.value)} placeholder="Core thesis abstract..." className="w-full h-24 bg-slate-950 border border-slate-800 rounded-lg p-3 text-sm text-slate-300 focus:outline-none focus:border-indigo-500 resize-none font-mono" /></div>
-            <div className="bg-slate-900 border border-slate-800 p-6 rounded-xl shadow-lg"><h3 className="font-bold text-slate-200 mb-4 text-sm flex items-center"><UploadCloud size={16} className="mr-2 text-indigo-400" /> Ongoing Research</h3><textarea value={vaultData.ongoingResearch || ''} onChange={(e) => handleVaultChange('ongoingResearch', e.target.value)} placeholder="e.g. Agentic Orchestration Layer (AOL)..." className="w-full h-24 bg-slate-950 border border-slate-800 rounded-lg p-3 text-sm text-slate-300 focus:outline-none focus:border-indigo-500 resize-none font-mono" /></div>
+
+          <div className={`rounded-xl border p-4 flex items-center justify-between gap-3 ${
+            isScholarshipProfileReady
+              ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-200'
+              : 'bg-amber-500/10 border-amber-500/30 text-amber-200'
+          }`}>
+            <div className="flex items-start gap-3">
+              {isScholarshipProfileReady ? <CheckCircle size={18} className="text-emerald-400 shrink-0 mt-0.5" /> : <AlertTriangle size={18} className="text-amber-400 shrink-0 mt-0.5" />}
+              <div className="text-xs space-y-1">
+                <p className="font-bold text-sm">
+                  {isScholarshipProfileReady
+                    ? 'Scholarship Eligibility Engine Unlocked'
+                    : `Eligibility Profile (${scholarshipCompletedCount}/${scholarshipProfileRequirements.length}) Needed`}
+                </p>
+                {!isScholarshipProfileReady && (
+                  <p className="text-amber-200/80">
+                    Missing: {missingScholarshipRequirements.map((r) => r.label).join(' · ')}
+                  </p>
+                )}
+              </div>
+            </div>
+            <span className="text-xs font-bold tabular-nums px-2.5 py-1 rounded bg-slate-950/60 border border-white/10 shrink-0">
+              {scholarshipCompletedCount} / {scholarshipProfileRequirements.length}
+            </span>
           </div>
         </div>
-        <div className="space-y-6">
-          <div className="bg-slate-900 border border-slate-800 p-6 rounded-xl shadow-lg">
-            <h3 className="font-bold text-slate-200 mb-4 flex items-center"><Award size={18} className="mr-2 text-indigo-400" /> Applicant Profile (Scout Sync)</h3>
-            <div className="space-y-4">
+
+        {/* Expanded Applicant Profile for Universities, Professors & Scholarship Eligibility */}
+        <div className="bg-slate-900 border border-slate-800 p-6 rounded-xl shadow-lg space-y-5">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-slate-800 pb-4">
+            <div>
+              <h3 className="font-bold text-slate-100 flex items-center text-base">
+                <Award size={18} className="mr-2 text-indigo-400" /> Applicant Profile (Synced Across Discovery & Matching)
+              </h3>
+              <p className="text-xs text-slate-400 mt-0.5">
+                Used to evaluate nationality rules, minimum CGPA, English scores, and funding fit without duplicate data entry.
+              </p>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+            <div>
+              <label className="text-xs font-bold text-slate-400 mb-1 flex justify-between">
+                <span>Full Name</span>
+                <span className="text-indigo-300">Required</span>
+              </label>
+              <input
+                type="text"
+                value={vaultData.fullName || ''}
+                onChange={(e) => handleVaultChange('fullName', e.target.value)}
+                placeholder="Your full name"
+                className="w-full bg-slate-950 border border-slate-800 rounded-lg p-2.5 text-sm text-slate-200 focus:outline-none focus:border-indigo-500"
+              />
+            </div>
+
+            <div>
+              <label className="text-xs font-bold text-slate-400 mb-1 flex justify-between">
+                <span>Nationality</span>
+                <span className="text-indigo-300">Scholarship Req</span>
+              </label>
+              <input
+                type="text"
+                value={vaultData.nationality || ''}
+                onChange={(e) => handleVaultChange('nationality', e.target.value)}
+                placeholder="e.g. Bangladeshi, Indian, Nigerian"
+                className="w-full bg-slate-950 border border-slate-800 rounded-lg p-2.5 text-sm text-slate-200 focus:outline-none focus:border-indigo-500"
+              />
+            </div>
+
+            <div>
+              <label className="text-xs font-bold text-slate-400 mb-1 block">Country of Residence</label>
+              <input
+                type="text"
+                value={vaultData.residenceCountry || ''}
+                onChange={(e) => handleVaultChange('residenceCountry', e.target.value)}
+                placeholder="e.g. Bangladesh"
+                className="w-full bg-slate-950 border border-slate-800 rounded-lg p-2.5 text-sm text-slate-200 focus:outline-none focus:border-indigo-500"
+              />
+            </div>
+
+            <div>
+              <label className="text-xs font-bold text-slate-400 mb-1 block">Current Country of Study</label>
+              <input
+                type="text"
+                value={vaultData.currentStudyCountry || ''}
+                onChange={(e) => handleVaultChange('currentStudyCountry', e.target.value)}
+                placeholder="e.g. Bangladesh"
+                className="w-full bg-slate-950 border border-slate-800 rounded-lg p-2.5 text-sm text-slate-200 focus:outline-none focus:border-indigo-500"
+              />
+            </div>
+
+            <div>
+              <label className="text-xs font-bold text-slate-400 mb-1 flex justify-between">
+                <span>Highest Completed Qualification</span>
+                <span className="text-indigo-300">Scholarship Req</span>
+              </label>
+              <input
+                type="text"
+                value={vaultData.highestQualification || ''}
+                onChange={(e) => handleVaultChange('highestQualification', e.target.value)}
+                placeholder="e.g. B.Sc. in Computer Science"
+                className="w-full bg-slate-950 border border-slate-800 rounded-lg p-2.5 text-sm text-slate-200 focus:outline-none focus:border-indigo-500"
+              />
+            </div>
+
+            <div>
+              <label className="text-xs font-bold text-slate-400 mb-1 block">Current Degree / Academic Level</label>
+              <input
+                type="text"
+                value={vaultData.currentDegreeLevel || ''}
+                onChange={(e) => handleVaultChange('currentDegreeLevel', e.target.value)}
+                placeholder="e.g. Final Year Undergraduate / MSc Graduate"
+                className="w-full bg-slate-950 border border-slate-800 rounded-lg p-2.5 text-sm text-slate-200 focus:outline-none focus:border-indigo-500"
+              />
+            </div>
+
+            <div>
+              <label className="text-xs font-bold text-slate-400 mb-1 flex justify-between">
+                <span>Academic Discipline / Field</span>
+                <span className="text-indigo-300">Scholarship Req</span>
+              </label>
+              <input
+                type="text"
+                value={vaultData.academicDiscipline || ''}
+                onChange={(e) => handleVaultChange('academicDiscipline', e.target.value)}
+                placeholder="e.g. Data Science, AI, Electrical Engineering"
+                className="w-full bg-slate-950 border border-slate-800 rounded-lg p-2.5 text-sm text-slate-200 focus:outline-none focus:border-indigo-500"
+              />
+            </div>
+
+            <div>
+              <label className="text-xs font-bold text-slate-400 mb-1 block">University / Institution</label>
+              <input
+                type="text"
+                value={vaultData.currentInstitution || ''}
+                onChange={(e) => handleVaultChange('currentInstitution', e.target.value)}
+                placeholder="e.g. BUET, University of Dhaka"
+                className="w-full bg-slate-950 border border-slate-800 rounded-lg p-2.5 text-sm text-slate-200 focus:outline-none focus:border-indigo-500"
+              />
+            </div>
+
+            <div className="grid grid-cols-2 gap-3">
               <div>
-                <label className="text-xs font-bold text-slate-500 mb-1 block">Target Degree</label>
-                <div className="grid grid-cols-2 gap-2">
-                  {['MSc', 'PhD'].map((deg) => (
+                <label className="text-xs font-bold text-slate-400 mb-1 flex justify-between">
+                  <span>CGPA / GPA</span>
+                  <span className="text-indigo-300">Required</span>
+                </label>
+                <input
+                  type="text"
+                  value={vaultData.cgpa || ''}
+                  onChange={(e) => handleVaultChange('cgpa', e.target.value)}
+                  placeholder="3.75 / 4.00"
+                  className="w-full bg-slate-950 border border-slate-800 rounded-lg p-2.5 text-sm text-slate-200 focus:outline-none focus:border-indigo-500 tabular-nums"
+                />
+              </div>
+              <div>
+                <label className="text-xs font-bold text-slate-400 mb-1 block">Graduation Year</label>
+                <input
+                  type="text"
+                  value={vaultData.graduationYear || ''}
+                  onChange={(e) => handleVaultChange('graduationYear', e.target.value)}
+                  placeholder="e.g. 2025"
+                  className="w-full bg-slate-950 border border-slate-800 rounded-lg p-2.5 text-sm text-slate-200 focus:outline-none focus:border-indigo-500 tabular-nums"
+                />
+              </div>
+            </div>
+
+            <div>
+              <label className="text-xs font-bold text-slate-400 mb-1 flex justify-between">
+                <span>Preferred Degree Level</span>
+                <span className="text-indigo-300">Multi-Select · Req</span>
+              </label>
+              <div className="grid grid-cols-4 gap-1.5">
+                {DEGREE_LEVEL_OPTIONS.map((deg) => {
+                  const selectedDegrees = parseMultiValueList(vaultData.targetDegree);
+                  const isSelected = selectedDegrees.some((d) => d.toLowerCase() === deg.toLowerCase());
+                  return (
                     <button
                       key={deg}
                       type="button"
-                      onClick={() => handleVaultChange('targetDegree', deg)}
-                      className={`py-2 px-3 rounded-lg text-xs font-bold border transition-colors ${
-                        (vaultData.targetDegree || 'PhD') === deg
+                      onClick={() => handleVaultChange('targetDegree', toggleMultiValueItem(vaultData.targetDegree, deg))}
+                      className={`py-2 px-2 rounded-lg text-xs font-bold border transition-colors ${
+                        isSelected
                           ? 'bg-indigo-600 border-indigo-500 text-white'
                           : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-slate-200'
                       }`}
                     >
                       {deg}
                     </button>
+                  );
+                })}
+              </div>
+              <p className="text-[11px] text-slate-500 mt-1">
+                Select one or more (e.g. MSc + PhD for direct US PhD after B.Sc.).
+              </p>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2.5">
+              <div>
+                <label className="text-xs font-bold text-slate-400 mb-1 flex justify-between">
+                  <span>English Test</span>
+                  <span className="text-indigo-300">Req</span>
+                </label>
+                <select
+                  value={vaultData.englishTestType || ''}
+                  onChange={(e) => handleVaultChange('englishTestType', e.target.value)}
+                  className="w-full bg-slate-950 border border-slate-800 rounded-lg p-2.5 text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
+                >
+                  <option value="">Select status...</option>
+                  {ENGLISH_TEST_OPTIONS.map((opt) => (
+                    <option key={opt} value={opt}>{opt}</option>
                   ))}
-                </div>
+                </select>
               </div>
               <div>
-                <label className="text-xs font-bold text-slate-500 mb-1 block">Current CGPA</label>
+                <label className="text-xs font-bold text-slate-400 mb-1 block">English Score</label>
                 <input
                   type="text"
-                  value={vaultData.cgpa || ''}
-                  onChange={(e) => handleVaultChange('cgpa', e.target.value)}
-                  placeholder="e.g. 3.75 / 4.00"
+                  value={vaultData.englishScore || ''}
+                  onChange={(e) => handleVaultChange('englishScore', e.target.value)}
+                  placeholder="e.g. 7.5 / 102 / MOI"
                   className="w-full bg-slate-950 border border-slate-800 rounded-lg p-2.5 text-sm text-slate-200 focus:outline-none focus:border-indigo-500 tabular-nums"
                 />
               </div>
             </div>
+
+            <div className="grid grid-cols-2 gap-2.5">
+              <div>
+                <label className="text-xs font-bold text-slate-400 mb-1 block">GRE / GMAT / Test</label>
+                <select
+                  value={vaultData.standardizedTestType || ''}
+                  onChange={(e) => handleVaultChange('standardizedTestType', e.target.value)}
+                  className="w-full bg-slate-950 border border-slate-800 rounded-lg p-2.5 text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
+                >
+                  <option value="">Optional...</option>
+                  {STANDARDIZED_TEST_OPTIONS.map((opt) => (
+                    <option key={opt} value={opt}>{opt}</option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="text-xs font-bold text-slate-400 mb-1 block">Test Score</label>
+                <input
+                  type="text"
+                  value={vaultData.standardizedScore || ''}
+                  onChange={(e) => handleVaultChange('standardizedScore', e.target.value)}
+                  placeholder="e.g. 320 / 680"
+                  className="w-full bg-slate-950 border border-slate-800 rounded-lg p-2.5 text-sm text-slate-200 focus:outline-none focus:border-indigo-500 tabular-nums"
+                />
+              </div>
+            </div>
+
+            <div className="sm:col-span-2">
+              <label className="text-xs font-bold text-slate-400 mb-1 flex justify-between">
+                <span>Preferred Study Destinations (Multi-Country)</span>
+                <span className="text-slate-500 font-normal">Select one or more</span>
+              </label>
+
+              <div className="bg-slate-950 border border-slate-800 rounded-lg p-3 space-y-2.5">
+                {/* Selected Country Chips */}
+                {parseMultiValueList(vaultData.preferredDestinations, { canonicalize: true }).length > 0 ? (
+                  <div className="flex flex-wrap gap-1.5">
+                    {parseMultiValueList(vaultData.preferredDestinations, { canonicalize: true }).map((countryName) => (
+                      <button
+                        key={countryName}
+                        type="button"
+                        onClick={() =>
+                          handleVaultChange(
+                            'preferredDestinations',
+                            toggleMultiValueItem(vaultData.preferredDestinations, countryName, { canonicalize: true })
+                          )
+                        }
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-semibold bg-indigo-600/20 border border-indigo-500/40 text-indigo-200 hover:bg-rose-500/15 hover:border-rose-500/40 hover:text-rose-200 transition-colors"
+                        title="Click to remove"
+                      >
+                        <span>{countryName}</span>
+                        <X size={12} />
+                      </button>
+                    ))}
+                  </div>
+                ) : (
+                  <p className="text-xs text-slate-500">No destinations selected yet. Pick from the quick buttons or dropdown below.</p>
+                )}
+
+                <div className="flex flex-col sm:flex-row gap-2">
+                  <select
+                    aria-label="Add preferred study destination"
+                    value=""
+                    onChange={(e) => {
+                      if (!e.target.value) return;
+                      handleVaultChange(
+                        'preferredDestinations',
+                        addMultiValueItem(vaultData.preferredDestinations, e.target.value, { canonicalize: true })
+                      );
+                    }}
+                    className="flex-1 bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-xs text-slate-200 focus:outline-none focus:border-indigo-500 cursor-pointer"
+                  >
+                    <option value="">+ Add country from dropdown (US, UK, Germany, Europe...)</option>
+                    {DESTINATION_GROUPS.map((group) => (
+                      <optgroup key={group.label} label={group.label}>
+                        {group.options.map((opt) => (
+                          <option key={opt} value={opt}>{opt}</option>
+                        ))}
+                      </optgroup>
+                    ))}
+                  </select>
+
+                  <div className="flex flex-wrap gap-1.5">
+                    {['United States', 'United Kingdom', 'Germany', 'Other European Countries'].map((quickCountry) => {
+                      const active = parseMultiValueList(vaultData.preferredDestinations, { canonicalize: true })
+                        .some((c) => c.toLowerCase() === quickCountry.toLowerCase());
+                      return (
+                        <button
+                          key={quickCountry}
+                          type="button"
+                          onClick={() =>
+                            handleVaultChange(
+                              'preferredDestinations',
+                              toggleMultiValueItem(vaultData.preferredDestinations, quickCountry, { canonicalize: true })
+                            )
+                          }
+                          className={`px-2.5 py-1.5 rounded-md text-[11px] font-semibold border transition-colors whitespace-nowrap ${
+                            active
+                              ? 'bg-indigo-600 border-indigo-500 text-white'
+                              : 'bg-slate-900 border-slate-800 text-slate-300 hover:border-slate-700'
+                          }`}
+                        >
+                          {quickCountry === 'United States'
+                            ? 'US'
+                            : quickCountry === 'United Kingdom'
+                              ? 'UK'
+                              : quickCountry === 'Other European Countries'
+                                ? 'Other Europe'
+                                : quickCountry}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div>
+              <label className="text-xs font-bold text-slate-400 mb-1 flex justify-between">
+                <span>Funding Preference</span>
+                <span className="text-indigo-300">Scholarship Req</span>
+              </label>
+              <select
+                value={vaultData.fundingPreference || ''}
+                onChange={(e) => handleVaultChange('fundingPreference', e.target.value)}
+                className="w-full bg-slate-950 border border-slate-800 rounded-lg p-2.5 text-sm text-slate-200 focus:outline-none focus:border-indigo-500"
+              >
+                <option value="">Select funding goal...</option>
+                {FUNDING_TYPE_OPTIONS.map((opt) => (
+                  <option key={opt} value={opt}>{opt}</option>
+                ))}
+              </select>
+            </div>
+          </div>
+        </div>
+
+      <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+        <div className="lg:col-span-2 space-y-6">
+          <div className="bg-slate-900 border border-slate-800 p-6 rounded-xl shadow-lg">
+            <h3 className="font-bold text-slate-200 mb-4 flex items-center justify-between">
+              <span className="flex items-center"><FileText size={18} className="mr-2 text-indigo-400" /> Raw CV Text Dump</span>
+              <span className="text-[11px] font-semibold text-indigo-300">Required for AI Search</span>
+            </h3>
+            <textarea value={vaultData.cvText || ''} onChange={(e) => handleVaultChange('cvText', e.target.value)} placeholder="Paste your CV text, degrees, publications, skills, and experience (minimum 20 characters)..." className="w-full h-40 bg-slate-950 border border-slate-800 rounded-lg p-4 text-sm text-slate-300 focus:outline-none focus:border-indigo-500 resize-none font-mono" />
+          </div>
+          <div className="bg-slate-900 border border-slate-800 p-6 rounded-xl shadow-lg">
+            <h3 className="font-bold text-slate-200 mb-4 flex items-center"><PenTool size={18} className="mr-2 text-indigo-400" /> Statement of Purpose (SOP)</h3>
+            <textarea value={vaultData.sopText || ''} onChange={(e) => handleVaultChange('sopText', e.target.value)} placeholder="Paste your SOP draft here..." className="w-full h-32 bg-slate-950 border border-slate-800 rounded-lg p-4 text-sm text-slate-300 focus:outline-none focus:border-indigo-500 resize-none font-mono" />
+          </div>
+        </div>
+        <div className="space-y-6">
+          <div className="bg-slate-900 border border-slate-800 p-6 rounded-xl shadow-lg">
+            <h3 className="font-bold text-slate-200 mb-3 text-sm flex items-center justify-between">
+              <span className="flex items-center"><UploadCloud size={16} className="mr-2 text-indigo-400" /> Ongoing Research & Interests</span>
+              <span className="text-[11px] font-semibold text-indigo-300">Required</span>
+            </h3>
+            <textarea value={vaultData.ongoingResearch || ''} onChange={(e) => handleVaultChange('ongoingResearch', e.target.value)} placeholder="e.g. Machine Learning for Medical Imaging, Power Electronics..." className="w-full h-24 bg-slate-950 border border-slate-800 rounded-lg p-3 text-sm text-slate-300 focus:outline-none focus:border-indigo-500 resize-none font-mono" />
+          </div>
+          <div className="bg-slate-900 border border-slate-800 p-6 rounded-xl shadow-lg">
+            <h3 className="font-bold text-slate-200 mb-3 text-sm flex items-center"><BrainCircuit size={16} className="mr-2 text-indigo-400" /> Research Proposal</h3>
+            <textarea value={vaultData.proposalText || ''} onChange={(e) => handleVaultChange('proposalText', e.target.value)} placeholder="Core thesis abstract..." className="w-full h-24 bg-slate-950 border border-slate-800 rounded-lg p-3 text-sm text-slate-300 focus:outline-none focus:border-indigo-500 resize-none font-mono" />
           </div>
           <div className="bg-slate-900 border border-slate-800 p-6 rounded-xl shadow-lg">
             <h3 className="font-bold text-slate-200 mb-4 flex items-center"><Globe size={18} className="mr-2 text-indigo-400" /> Academic Links</h3>
@@ -1525,7 +2156,26 @@ export default function App() {
         <div className="mx-auto max-w-7xl">
           {activeTab === 'dashboard' && renderDashboard()}
           {activeTab === 'outreach' && renderKanban()}
-          {activeTab === 'scholarships' && renderScholarships()}
+          {activeTab === 'scholarships' && (
+            <ScholarshipWorkspace
+              savedScholarships={scholarships}
+              discoveryState={scholarshipDiscoveryState}
+              isDiscovering={isDiscoveringScholarships}
+              vaultData={vaultData}
+              missingProfileFields={missingScholarshipRequirements}
+              onGoToVault={() => setActiveTab('vault')}
+              onRunDiscovery={runScholarshipDiscovery}
+              onAskCounselor={askScholarshipCounselor}
+              onOpenManualModal={() => setCrmModal('addScholarship')}
+              onSaveScholarship={handleSaveDiscoveredScholarship}
+              onToggleFavorite={handleToggleScholarshipFavorite}
+              onUpdateScholarshipField={handleUpdateScholarshipField}
+              onDeleteScholarship={handleDeleteScholarship}
+              onGenerateReadiness={handleGenerateScholarshipReadiness}
+              isGeneratingReadiness={isGeneratingScholarshipReadiness}
+              readinessError={scholarshipReadinessError}
+            />
+          )}
           {activeTab === 'universities' && renderTargetUniversities()}
           {activeTab === 'countries' && renderTargetCountries()}
           {activeTab === 'vault' && renderVault()}
@@ -1608,87 +2258,6 @@ export default function App() {
         </div>
       )}
 
-      {/* GLOBAL: Editable Scholarship Side Panel */}
-      {selectedScholarship && (
-        <div className="fixed inset-y-0 right-0 w-full md:w-[450px] bg-slate-900 shadow-2xl border-l border-slate-700 z-50 flex flex-col animate-in slide-in-from-right">
-          <div className="p-5 border-b border-slate-800 flex justify-between items-start bg-slate-950 gap-2">
-            <div className="min-w-0">
-              <h2 className="text-lg font-bold text-slate-100 mb-1 truncate">{selectedScholarship.name}</h2>
-              <span className="inline-flex items-center text-[10px] font-medium bg-slate-800 text-slate-300 px-2 py-0.5 rounded"><Globe size={10} className="mr-1" /> {selectedScholarship.country}</span>
-            </div>
-            <button onClick={() => { setSelectedScholarship(null); setConfirmDelete(null); }} className="text-slate-400 hover:text-white p-2 bg-slate-800 rounded-lg shrink-0"><X size={18} /></button>
-          </div>
-          <div className="flex-1 overflow-y-auto p-5 space-y-4">
-
-            <div className="bg-slate-800 p-3 rounded-lg border border-slate-700">
-              <label className="text-[10px] text-slate-500 uppercase font-bold mb-1 block">Editable Status</label>
-              <select value={selectedScholarship.status || 'Discovery'} onChange={(e) => handleScholarshipUpdate(selectedScholarship.id, 'status', e.target.value)} className="w-full bg-slate-950 border border-slate-600 text-slate-200 text-xs font-bold rounded p-1.5 outline-none cursor-pointer focus:border-indigo-500 transition-colors">
-                {SCHOLARSHIP_STATUSES.map(col => <option key={col} value={col}>{col}</option>)}
-              </select>
-            </div>
-
-            <div className="grid grid-cols-2 gap-3">
-              <div><label className="text-[10px] text-slate-500 uppercase font-bold mb-1 block">Scholarship Name</label><input type="text" value={selectedScholarship.name || ''} onChange={(e) => handleScholarshipUpdate(selectedScholarship.id, 'name', e.target.value)} className="w-full bg-slate-950 border border-slate-700 rounded p-2 text-sm text-slate-200 focus:border-indigo-500 outline-none" /></div>
-              <div><label className="text-[10px] text-slate-500 uppercase font-bold mb-1 block">Country</label><input type="text" value={selectedScholarship.country || ''} onChange={(e) => handleScholarshipUpdate(selectedScholarship.id, 'country', e.target.value)} className="w-full bg-slate-950 border border-slate-700 rounded p-2 text-sm text-slate-200 focus:border-indigo-500 outline-none" /></div>
-            </div>
-
-            <div className="grid grid-cols-2 gap-3">
-              <div><label className="text-[10px] text-slate-500 uppercase font-bold mb-1 block">Provider</label><input type="text" value={selectedScholarship.provider || ''} onChange={(e) => handleScholarshipUpdate(selectedScholarship.id, 'provider', e.target.value)} className="w-full bg-slate-950 border border-slate-700 rounded p-2 text-sm text-slate-200 focus:border-indigo-500 outline-none" /></div>
-              <div><label className="text-[10px] text-slate-500 uppercase font-bold mb-1 block">Amount</label><input type="text" value={selectedScholarship.amount || ''} onChange={(e) => handleScholarshipUpdate(selectedScholarship.id, 'amount', e.target.value)} className="w-full bg-slate-950 border border-slate-700 rounded p-2 text-sm text-emerald-400 font-bold focus:border-indigo-500 outline-none" /></div>
-            </div>
-
-            <div><label className="text-[10px] text-slate-500 uppercase font-bold mb-1 block">Result / Deadline Date</label><input type="date" value={selectedScholarship.resultDate || ''} onChange={(e) => handleScholarshipUpdate(selectedScholarship.id, 'resultDate', e.target.value)} className="w-full bg-slate-950 border border-slate-700 rounded p-2 text-sm text-slate-200 focus:border-indigo-500 outline-none" /></div>
-
-            <div className="pt-4 border-t border-slate-800">
-              <h3 className="text-xs font-bold text-slate-300 mb-3 uppercase flex items-center"><LinkIcon size={12} className="mr-1 text-indigo-400" /> Portal & Login Reference</h3>
-              <div className="space-y-3">
-                <div>
-                  <div className="flex items-center justify-between mb-1">
-                    <label className="text-[10px] text-slate-500 font-bold">Portal URL</label>
-                    {normalizeExternalUrl(selectedScholarship.portalUrl) && (
-                      <a
-                        href={normalizeExternalUrl(selectedScholarship.portalUrl)}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="text-[11px] font-semibold text-indigo-400 hover:text-indigo-300 inline-flex items-center"
-                      >
-                        Open Portal <ExternalLink size={11} className="ml-1" />
-                      </a>
-                    )}
-                  </div>
-                  <input type="text" value={selectedScholarship.portalUrl || ''} onChange={(e) => handleScholarshipUpdate(selectedScholarship.id, 'portalUrl', e.target.value)} placeholder="https://..." className="w-full bg-slate-950 border border-slate-700 rounded p-2 text-sm text-indigo-400 focus:border-indigo-500 outline-none" />
-                </div>
-                <div><label className="text-[10px] text-slate-500 font-bold mb-1 block">Username / Applicant ID</label><input type="text" value={selectedScholarship.username || ''} onChange={(e) => handleScholarshipUpdate(selectedScholarship.id, 'username', e.target.value)} className="w-full bg-slate-950 border border-slate-700 rounded p-2 text-sm text-slate-200 focus:border-indigo-500 outline-none font-mono" /></div>
-                <div>
-                  <label className="text-[10px] text-slate-500 font-bold mb-1 block">Portal Password Hint / Reference</label>
-                  <div className="flex items-center bg-slate-950 rounded border border-slate-700 overflow-hidden focus-within:border-indigo-500">
-                    <input type={showPasswordMap[selectedScholarship.id] ? "text" : "password"} value={selectedScholarship.password || ''} onChange={(e) => handleScholarshipUpdate(selectedScholarship.id, 'password', e.target.value)} placeholder="e.g. Stored in Bitwarden (MEXT)" className="w-full bg-transparent p-2 text-sm text-slate-200 outline-none font-mono" />
-                    <button type="button" onClick={() => togglePasswordVisibility(selectedScholarship.id)} className="px-3 text-slate-400 hover:text-white">{showPasswordMap[selectedScholarship.id] ? <EyeOff size={14} /> : <Eye size={14} />}</button>
-                  </div>
-                  <p className="text-[11px] text-slate-500 mt-1">Security tip: store a hint or password-manager reference instead of a real password.</p>
-                </div>
-              </div>
-            </div>
-
-            <div className="pt-4 border-t border-slate-800">
-              {confirmDelete?.type === 'scholarship' && confirmDelete.id === selectedScholarship.id ? (
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-xs text-rose-300 font-semibold">Delete this scholarship?</span>
-                  <div className="flex gap-2">
-                    <button onClick={() => handleDeleteScholarship(selectedScholarship.id)} className="px-3 py-1.5 rounded-lg text-xs font-bold bg-rose-600 hover:bg-rose-500 text-white">Confirm</button>
-                    <button onClick={() => setConfirmDelete(null)} className="px-3 py-1.5 rounded-lg text-xs font-bold bg-slate-800 hover:bg-slate-700 text-slate-300">Cancel</button>
-                  </div>
-                </div>
-              ) : (
-                <button onClick={() => setConfirmDelete({ type: 'scholarship', id: selectedScholarship.id })} className="w-full py-2 rounded-lg text-xs font-bold bg-rose-500/10 hover:bg-rose-500/20 border border-rose-500/30 text-rose-300 flex items-center justify-center">
-                  <Trash2 size={14} className="mr-1.5" /> Delete Scholarship
-                </button>
-              )}
-            </div>
-          </div>
-        </div>
-      )}
-
       {/* CRM Modals (Add / Find - Professors, Universities & Scholarships) */}
       {crmModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-sm animate-in fade-in">
@@ -1699,15 +2268,62 @@ export default function App() {
                 {crmModal === 'findProf' && <><Search className="mr-2 text-indigo-400" /> AI Professor Discovery</>}
                 {crmModal === 'findUniversity' && <><Globe className="mr-2 text-indigo-400" /> AI University Scout</>}
                 {crmModal === 'addScholarship' && <><Plus className="mr-2 text-emerald-400" /> Add Scholarship Manually</>}
-                {crmModal === 'findScholarship' && <><Search className="mr-2 text-indigo-400" /> AI Scholarship Discovery</>}
               </h3>
               <button onClick={() => setCrmModal(null)} className="text-slate-400 hover:text-white"><X size={20} /></button>
             </div>
 
             <div className="p-6 overflow-y-auto">
 
+              {/* VAULT GATE: Require Document Vault before AI University Scout or AI Professor Discovery */}
+              {(crmModal === 'findUniversity' || crmModal === 'findProf') && !isVaultComplete && (
+                <div className="bg-slate-950 border border-amber-500/30 rounded-xl p-6 space-y-5">
+                  <div className="flex items-start gap-3">
+                    <div className="p-2.5 rounded-lg bg-amber-500/15 text-amber-400 shrink-0">
+                      <Lock size={20} />
+                    </div>
+                    <div>
+                      <h4 className="font-bold text-base text-slate-100">Complete Your Document Vault First</h4>
+                      <p className="text-xs text-slate-400 mt-1 leading-relaxed">
+                        {crmModal === 'findUniversity'
+                          ? 'AI University Scout uses your degree target, CGPA, research focus, and CV to verify matching programs and eligibility.'
+                          : 'AI Professor Discovery uses your degree target, research focus, and CV background to match faculty accurately.'}
+                      </p>
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    {vaultRequirements.map((req) => (
+                      <div
+                        key={req.key}
+                        className={`flex items-center gap-2 px-3 py-2 rounded-lg border text-xs ${
+                          req.met
+                            ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+                            : 'bg-slate-900 border-slate-800 text-slate-300'
+                        }`}
+                      >
+                        {req.met ? (
+                          <CheckCircle size={14} className="text-emerald-400 shrink-0" />
+                        ) : (
+                          <AlertTriangle size={14} className="text-amber-400 shrink-0" />
+                        )}
+                        <span>{req.label}</span>
+                      </div>
+                    ))}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCrmModal(null);
+                      setActiveTab('vault');
+                    }}
+                    className="w-full bg-indigo-600 hover:bg-indigo-500 text-white font-bold py-2.5 px-4 rounded-lg text-sm flex items-center justify-center transition-colors"
+                  >
+                    Complete Document Vault <ArrowRight size={16} className="ml-2" />
+                  </button>
+                </div>
+              )}
+
               {/* UNIVERSITY: AI University Scout (4-Stage Grounded Discovery) */}
-              {crmModal === 'findUniversity' && (
+              {crmModal === 'findUniversity' && isVaultComplete && (
                 <div className="space-y-6">
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                     {/* Filter 1: Country Selector */}
@@ -2018,7 +2634,7 @@ export default function App() {
               )}
 
               {/* PROFESSOR: AI Find */}
-              {crmModal === 'findProf' && (
+              {crmModal === 'findProf' && isVaultComplete && (
                 <div className="space-y-4">
                   <p className="text-sm text-slate-400">Enter a topic, university, or region. Gemini will hunt down top professors and format them as interactive cards.</p>
                   <div className="flex space-x-2">
@@ -2056,52 +2672,17 @@ export default function App() {
               {/* SCHOLARSHIP: Manual Add */}
               {crmModal === 'addScholarship' && (
                 <form onSubmit={handleManualAddScholarship} className="space-y-4">
-                  <div className="grid grid-cols-2 gap-4">
-                    <div><label className="text-xs font-bold text-slate-400">Scholarship Name</label><input required value={newScholarshipForm.name || ''} onChange={e => setNewScholarshipForm({ ...newScholarshipForm, name: e.target.value })} className="w-full mt-1 bg-slate-950 border border-slate-700 focus:border-indigo-500 rounded p-2 text-sm outline-none" /></div>
-                    <div><label className="text-xs font-bold text-slate-400">Provider</label><input value={newScholarshipForm.provider || ''} onChange={e => setNewScholarshipForm({ ...newScholarshipForm, provider: e.target.value })} className="w-full mt-1 bg-slate-950 border border-slate-700 focus:border-indigo-500 rounded p-2 text-sm outline-none" /></div>
-                    <div><label className="text-xs font-bold text-slate-400">Target Country</label><input required value={newScholarshipForm.country || ''} onChange={e => setNewScholarshipForm({ ...newScholarshipForm, country: e.target.value })} className="w-full mt-1 bg-slate-950 border border-slate-700 focus:border-indigo-500 rounded p-2 text-sm outline-none" /></div>
-                    <div><label className="text-xs font-bold text-slate-400">Amount / Value</label><input value={newScholarshipForm.amount || ''} onChange={e => setNewScholarshipForm({ ...newScholarshipForm, amount: e.target.value })} className="w-full mt-1 bg-slate-950 border border-slate-700 focus:border-indigo-500 rounded p-2 text-sm outline-none" placeholder="e.g. $50,000" /></div>
-                    <div><label className="text-xs font-bold text-slate-400">Result / Deadline Date</label><input type="date" value={newScholarshipForm.resultDate || ''} onChange={e => setNewScholarshipForm({ ...newScholarshipForm, resultDate: e.target.value })} className="w-full mt-1 bg-slate-950 border border-slate-700 focus:border-indigo-500 rounded p-2 text-sm outline-none" /></div>
-                    <div><label className="text-xs font-bold text-slate-400">Status</label><select value={newScholarshipForm.status || 'Discovery'} onChange={e => setNewScholarshipForm({ ...newScholarshipForm, status: e.target.value })} className="w-full mt-1 bg-slate-950 border border-slate-700 focus:border-indigo-500 rounded p-2 text-sm outline-none">{SCHOLARSHIP_STATUSES.map(col => <option key={col} value={col}>{col}</option>)}</select></div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                    <div><label className="text-xs font-bold text-slate-400">Scholarship Name</label><input required value={newScholarshipForm.name || ''} onChange={e => setNewScholarshipForm({ ...newScholarshipForm, name: e.target.value })} placeholder="e.g. DAAD EPOS" className="w-full mt-1 bg-slate-950 border border-slate-700 focus:border-indigo-500 rounded p-2 text-sm outline-none" /></div>
+                    <div><label className="text-xs font-bold text-slate-400">Provider / University</label><input value={newScholarshipForm.provider || ''} onChange={e => setNewScholarshipForm({ ...newScholarshipForm, provider: e.target.value })} placeholder="e.g. DAAD Germany" className="w-full mt-1 bg-slate-950 border border-slate-700 focus:border-indigo-500 rounded p-2 text-sm outline-none" /></div>
+                    <div><label className="text-xs font-bold text-slate-400">Target Country</label><input required value={newScholarshipForm.country || ''} onChange={e => setNewScholarshipForm({ ...newScholarshipForm, country: e.target.value })} placeholder="e.g. Germany" className="w-full mt-1 bg-slate-950 border border-slate-700 focus:border-indigo-500 rounded p-2 text-sm outline-none" /></div>
+                    <div><label className="text-xs font-bold text-slate-400">Funding Coverage / Value</label><input value={newScholarshipForm.amount || ''} onChange={e => setNewScholarshipForm({ ...newScholarshipForm, amount: e.target.value })} className="w-full mt-1 bg-slate-950 border border-slate-700 focus:border-indigo-500 rounded p-2 text-sm outline-none" placeholder="e.g. Fully Funded / €934/mo" /></div>
+                    <div><label className="text-xs font-bold text-slate-400">Closing Deadline Date</label><input type="date" value={newScholarshipForm.resultDate || ''} onChange={e => setNewScholarshipForm({ ...newScholarshipForm, resultDate: e.target.value })} className="w-full mt-1 bg-slate-950 border border-slate-700 focus:border-indigo-500 rounded p-2 text-sm outline-none tabular-nums" /></div>
+                    <div><label className="text-xs font-bold text-slate-400">Application Stage</label><select value={newScholarshipForm.status || 'Saved'} onChange={e => setNewScholarshipForm({ ...newScholarshipForm, status: e.target.value })} className="w-full mt-1 bg-slate-950 border border-slate-700 focus:border-indigo-500 rounded p-2 text-sm outline-none">{SCHOLARSHIP_STATUSES.map(col => <option key={col} value={col}>{col}</option>)}</select></div>
                   </div>
-                  <button type="submit" className="w-full bg-emerald-600 hover:bg-emerald-500 text-white font-bold py-2.5 rounded-lg mt-4 shadow-lg transition-colors">Save to Vault</button>
+                  <div><label className="text-xs font-bold text-slate-400">Official Application / Portal URL</label><input type="text" value={newScholarshipForm.officialUrl || ''} onChange={e => setNewScholarshipForm({ ...newScholarshipForm, officialUrl: e.target.value, portalUrl: e.target.value })} placeholder="https://..." className="w-full mt-1 bg-slate-950 border border-slate-700 focus:border-indigo-500 rounded p-2 text-sm outline-none" /></div>
+                  <button type="submit" className="w-full bg-emerald-600 hover:bg-emerald-500 text-white font-bold py-2.5 rounded-lg mt-4 shadow-lg transition-colors">Save to Tracker</button>
                 </form>
-              )}
-
-              {/* SCHOLARSHIP: AI Find */}
-              {crmModal === 'findScholarship' && (
-                <div className="space-y-4">
-                  <p className="text-sm text-slate-400">Tell Gemini what kind of funding you need (e.g. "PhD Grants for Generative AI in Japan").</p>
-                  <div className="flex space-x-2">
-                    <input type="text" placeholder="Search parameters..." value={scholarshipAiQuery || ''} onChange={e => setScholarshipAiQuery(e.target.value)} onKeyDown={e => e.key === 'Enter' && runScholarshipDiscovery()} className="flex-1 bg-slate-950 border border-slate-700 rounded-lg px-4 py-2 text-sm focus:border-indigo-500 outline-none" />
-                    <button onClick={runScholarshipDiscovery} disabled={isSearchingScholarshipAI || !scholarshipAiQuery} className="bg-indigo-600 hover:bg-indigo-500 text-white px-4 rounded-lg flex items-center justify-center disabled:opacity-50 transition-colors">
-                      {isSearchingScholarshipAI ? <Loader2 size={18} className="animate-spin" /> : <Sparkles size={18} />}
-                    </button>
-                  </div>
-                  {scholarshipAiResults && (
-                    <div className="mt-6">
-                      <h3 className="text-indigo-400 font-bold mb-4 flex items-center"><Award size={18} className="mr-2" /> AI Scholarship Matchmaker</h3>
-                      {Array.isArray(scholarshipAiResults) ? (
-                        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                          {scholarshipAiResults.map((res, i) => (
-                            <div key={i} className="bg-slate-950 border border-slate-800 p-4 rounded-lg flex flex-col hover:border-indigo-500 transition-colors">
-                              <h4 className="font-bold text-slate-200">{res.name}</h4>
-                              <p className="text-xs text-slate-400 mb-2">{res.provider} • {res.country} • {res.amount}</p>
-                              <p className="text-xs text-slate-300 italic mb-4 leading-relaxed">"{res.matchReason}"</p>
-                              <button onClick={() => { executeAddScholarship({ ...res, status: 'Discovery' }); setScholarshipAiResults(prev => Array.isArray(prev) ? prev.filter((_, idx) => idx !== i) : prev); }} className="mt-auto w-full text-xs font-bold bg-emerald-600 hover:bg-emerald-500 text-white px-3 py-2 rounded transition-colors flex items-center justify-center">
-                                <Plus size={14} className="mr-1" /> Quick Add to Vault
-                              </button>
-                            </div>
-                          ))}
-                        </div>
-                      ) : (
-                        <div className="bg-slate-950 border border-slate-800 p-4 rounded-lg text-sm text-slate-300 whitespace-pre-wrap font-mono max-h-64 overflow-y-auto">
-                          {typeof scholarshipAiResults === 'object' ? JSON.stringify(scholarshipAiResults, null, 2) : String(scholarshipAiResults)}
-                        </div>
-                      )}
-                    </div>
-                  )}
-                </div>
               )}
             </div>
           </div>
