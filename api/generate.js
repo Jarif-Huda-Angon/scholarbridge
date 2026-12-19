@@ -1,6 +1,7 @@
 // api/generate.js
 import { GoogleGenAI } from '@google/genai';
 import admin from 'firebase-admin';
+import { verifyProfEmailFromOfficialPages } from './profEmailLookup.js';
 import {
   VERIFIED_SCHOLARSHIP_REGISTRY,
   selectRelevantRegistryScholarships,
@@ -1835,69 +1836,115 @@ async function handleFindProfEmail(req, res) {
 
   const searchUrl = `https://www.google.com/search?q=${encodeURIComponent(`${cleanName} ${cleanUni} ${department} official email`)}`;
 
-  const prompt = `Search the official university faculty directory or lab homepage for Professor ${cleanName} at ${cleanUni}${department ? ` (${department})` : ''}${country ? `, ${country}` : ''}.
+  // 1) Try Gemini grounded web search first when not currently quota-blocked
+  if (Date.now() >= groundedSearchBlockedUntil) {
+    try {
+      const groundedPrompt = `Search the official university faculty directory or lab homepage for Professor ${cleanName} at ${cleanUni}${department ? ` (${department})` : ''}${country ? `, ${country}` : ''}.
 Find their official publicly listed academic email address.
 CRITICAL RULES:
 - Return ONLY a valid email address that actually appears on an official university/faculty web page in search results.
-- NEVER guess, fabricate, or construct an email pattern (e.g. first.last@university.edu) if it is not explicitly verified.
-- Respond STRICTLY as a single JSON object (no markdown, no explanation):
+- NEVER guess or fabricate an email pattern.
+- Respond STRICTLY as a single JSON object:
 {"email":"verified@university.edu or empty string","sourceUrl":"https://... or empty string","sourceTitle":"page title or empty string","note":"short explanation"}`;
 
-  const { response, grounded } = await generateWithFallback(ai, {
-    contents: prompt,
-    config: {
-      systemInstruction: 'You are a factual academic directory lookup API. Respond strictly with valid JSON. Never guess unverified email addresses.',
-      tools: [{ googleSearch: {} }],
-    },
-    allowUngroundedFallback: true,
-  });
+      const { response, grounded } = await generateWithFallback(ai, {
+        contents: groundedPrompt,
+        config: {
+          systemInstruction: 'You are a factual academic directory lookup API. Respond strictly with valid JSON. Never guess unverified email addresses.',
+          tools: [{ googleSearch: {} }],
+        },
+        allowUngroundedFallback: false,
+      });
 
-  const sources = extractGroundingSources(response?.interaction);
-  const rawText = String(response?.text || '').trim();
-  const match = rawText.match(/\{[\s\S]*\}/);
-  let parsed = null;
-  if (match) {
-    try {
-      parsed = JSON.parse(match[0]);
+      const sources = extractGroundingSources(response?.interaction);
+      const rawText = String(response?.text || '').trim();
+      const match = rawText.match(/\{[\s\S]*\}/);
+      let parsed = null;
+      if (match) {
+        try {
+          parsed = JSON.parse(match[0]);
+        } catch {
+          parsed = null;
+        }
+      }
+
+      const rawEmail = String(parsed?.email || '').trim();
+      if (grounded && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(rawEmail)) {
+        const sourceUrl =
+          (parsed?.sourceUrl && /^https?:\/\//i.test(parsed.sourceUrl.trim()) ? parsed.sourceUrl.trim() : '') ||
+          sources[0]?.uri ||
+          '';
+        const sourceTitle = String(parsed?.sourceTitle || sources[0]?.title || 'Official Directory').trim();
+        return res.status(200).json({
+          email: rawEmail,
+          verified: true,
+          grounded: true,
+          sourceUrl,
+          sourceTitle,
+          searchUrl,
+          note: String(parsed?.note || `Verified via ${sourceTitle}`).trim(),
+        });
+      }
     } catch {
-      parsed = null;
+      // Fall through to live official university page verification
     }
   }
 
-  const rawEmail = String(parsed?.email || '').trim();
-  const emailValid = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(rawEmail);
+  // 2) Live Official Faculty Page Verification (works even without Gemini Search grounding quota)
+  // Ask the model for candidate official HTTPS faculty directory/profile URLs, then fetch and verify live HTML.
+  const urlPrompt = `List up to 6 likely official HTTPS university faculty profile, lab homepage, or department directory URLs for Professor ${cleanName} at ${cleanUni}${department ? ` (${department})` : ''}${country ? `, ${country}` : ''}.
+Also provide the university's official root domain (e.g. "bu.edu", "sjsu.edu", "mit.edu").
+Respond STRICTLY as a single JSON object (no markdown):
+{"domain":"university.edu","candidateUrls":["https://..."]}`;
 
-  // Only auto-return verified emails from grounded search so we never give a guessed/bouncing email.
-  if (grounded && emailValid) {
-    const sourceUrl =
-      (parsed?.sourceUrl && /^https?:\/\//i.test(parsed.sourceUrl.trim()) ? parsed.sourceUrl.trim() : '') ||
-      sources[0]?.uri ||
-      '';
-    const sourceTitle = String(parsed?.sourceTitle || sources[0]?.title || 'Official Directory').trim();
-    return res.status(200).json({
-      email: rawEmail,
-      verified: true,
-      grounded: true,
-      sourceUrl,
-      sourceTitle,
-      searchUrl,
-      note: String(parsed?.note || `Found on ${sourceTitle}`).trim(),
+  let candidateUrls = [];
+  let expectedDomain = '';
+
+  try {
+    const { response } = await generateWithFallback(ai, {
+      contents: urlPrompt,
+      config: {
+        systemInstruction: 'You are a JSON API that returns official university faculty profile URLs. Output valid JSON only.',
+      },
+      allowUngroundedFallback: false,
     });
+    const rawText = String(response?.text || '').trim();
+    const match = rawText.match(/\{[\s\S]*\}/);
+    if (match) {
+      const parsed = JSON.parse(match[0]);
+      expectedDomain = String(parsed?.domain || '').trim();
+      candidateUrls = Array.isArray(parsed?.candidateUrls) ? parsed.candidateUrls : [];
+    }
+  } catch {
+    // ignore and still return helpful directory search link
   }
 
-  // Explicitly avoid returning ungrounded/guessed email addresses.
-  const fallbackNote = !grounded
-    ? 'Live web search is unavailable on this API tier — click Search Directory to verify the official faculty email.'
-    : 'No verified public email was confirmed automatically — click Search Directory to check the official faculty page.';
+  const verifiedMatch = await verifyProfEmailFromOfficialPages({
+    name: cleanName,
+    expectedDomain,
+    candidateUrls,
+  });
+
+  if (verifiedMatch?.email) {
+    return res.status(200).json({
+      email: verifiedMatch.email,
+      verified: true,
+      grounded: true,
+      sourceUrl: verifiedMatch.sourceUrl,
+      sourceTitle: verifiedMatch.sourceTitle,
+      searchUrl,
+      note: `Verified directly on ${verifiedMatch.sourceTitle}.`,
+    });
+  }
 
   return res.status(200).json({
     email: '',
     verified: false,
-    grounded,
-    sourceUrl: sources[0]?.uri || '',
-    sourceTitle: sources[0]?.title || '',
+    grounded: false,
+    sourceUrl: '',
+    sourceTitle: '',
     searchUrl,
-    note: fallbackNote,
+    note: 'Could not read an official email automatically from the university page — click Search Directory to grab it in one click.',
   });
 }
 
