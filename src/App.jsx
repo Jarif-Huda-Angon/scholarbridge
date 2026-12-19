@@ -15,6 +15,7 @@ import { doc, getDoc, setDoc } from 'firebase/firestore';
 import { auth, db, isFirebaseConfigured } from './firebase';
 import LandingScreen from './LandingScreen';
 import ScholarshipWorkspace from './components/ScholarshipWorkspace';
+import CommandDashboard from './components/CommandDashboard';
 import {
   SCHOLARSHIP_STATUSES,
   DEGREE_LEVEL_OPTIONS,
@@ -24,8 +25,6 @@ import {
   STANDARDIZED_TEST_OPTIONS,
   addMultiValueItem,
   getScholarshipProfileRequirements,
-  getDeadlineReminderInfo,
-  isScholarshipClosed,
   normalizeScholarshipRecord,
   normalizeScholarshipStatus,
   normalizeExternalUrl,
@@ -36,6 +35,37 @@ import {
 const LOCAL_SESSION_KEY = 'scholarbridge_local_session';
 const LOCAL_USERS_KEY = 'scholarbridge_local_users';
 const LOCAL_DATA_PREFIX = 'scholarbridge_workspace_';
+const MOMENTUM_STORAGE_KEY = 'scholarbridge_momentum_streak_v1';
+
+const getLocalDayKey = (ts = Date.now()) => {
+  const d = new Date(ts);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+};
+
+const getYesterdayDayKey = (ts = Date.now()) => {
+  const d = new Date(ts);
+  d.setDate(d.getDate() - 1);
+  return getLocalDayKey(d.getTime());
+};
+
+const loadMomentumState = () => {
+  try {
+    const raw = localStorage.getItem(MOMENTUM_STORAGE_KEY);
+    if (!raw) return { lastActionDate: null, streakDays: 0, actionsToday: 0, totalActions: 0 };
+    const parsed = JSON.parse(raw);
+    return {
+      lastActionDate: typeof parsed?.lastActionDate === 'string' ? parsed.lastActionDate : null,
+      streakDays: Math.max(0, Number(parsed?.streakDays) || 0),
+      actionsToday: Math.max(0, Number(parsed?.actionsToday) || 0),
+      totalActions: Math.max(0, Number(parsed?.totalActions) || 0),
+    };
+  } catch {
+    return { lastActionDate: null, streakDays: 0, actionsToday: 0, totalActions: 0 };
+  }
+};
 
 const getStoredLocalUser = () => {
   try {
@@ -439,6 +469,9 @@ export default function App() {
   const [scholarshipReadinessError, setScholarshipReadinessError] = useState('');
   const [programResearchState, setProgramResearchState] = useState(null);
   const [isRunningProgramResearch, setIsRunningProgramResearch] = useState(false);
+  const [scholarshipSubTab, setScholarshipSubTab] = useState('discovery');
+  const [scholarshipTabNonce, setScholarshipTabNonce] = useState(0);
+  const [momentumState, setMomentumState] = useState(loadMomentumState);
 
   const [drafts, setDrafts] = useState(() => {
     if (isFirebaseConfigured) return {};
@@ -689,8 +722,63 @@ export default function App() {
   const scholarshipProfileRequirements = getScholarshipProfileRequirements(vaultData);
   const missingScholarshipRequirements = scholarshipProfileRequirements.filter((req) => !req.met);
 
+  const openScholarshipsTab = (subTab = 'discovery') => {
+    setScholarshipSubTab(subTab || 'discovery');
+    setScholarshipTabNonce((prev) => prev + 1);
+    setActiveTab('scholarships');
+  };
+
+  const recordMomentumAction = () => {
+    const today = getLocalDayKey();
+    const yesterday = getYesterdayDayKey();
+    setMomentumState((prev) => {
+      let nextStreak = prev.streakDays;
+      let nextToday = prev.actionsToday;
+      if (prev.lastActionDate === today) {
+        nextToday = prev.actionsToday + 1;
+        nextStreak = Math.max(1, prev.streakDays);
+      } else if (prev.lastActionDate === yesterday) {
+        nextToday = 1;
+        nextStreak = prev.streakDays + 1;
+      } else {
+        nextToday = 1;
+        nextStreak = 1;
+      }
+      const next = {
+        lastActionDate: today,
+        streakDays: nextStreak,
+        actionsToday: nextToday,
+        totalActions: prev.totalActions + 1,
+      };
+      try {
+        localStorage.setItem(MOMENTUM_STORAGE_KEY, JSON.stringify(next));
+      } catch {
+        // ignore storage quota errors
+      }
+      return next;
+    });
+  };
+
+  const getActiveMomentumStats = () => {
+    const today = getLocalDayKey(nowTs);
+    const yesterday = getYesterdayDayKey(nowTs);
+    const isAlive = momentumState.lastActionDate === today || momentumState.lastActionDate === yesterday;
+    return {
+      streakDays: isAlive ? momentumState.streakDays : 0,
+      actionsToday: momentumState.lastActionDate === today ? momentumState.actionsToday : 0,
+      totalActions: momentumState.totalActions,
+    };
+  };
+
   // --- DATA MODIFICATION (EDITABLE & DELETABLE ENTITIES) ---
   const handleProfUpdate = (profId, field, value) => {
+    const targetProf = professors.find(p => p.id === profId);
+    const isProgressMilestone =
+      field === 'statusPhase' &&
+      targetProf &&
+      targetProf.statusPhase !== value &&
+      ['Contacted', 'Follow-up 1', 'Replied', 'Accepted'].includes(value);
+
     setProfessors(prev => prev.map(p => {
       if (p.id === profId) {
         const requiresDateUpdate = (field === 'statusPhase') && (value === 'Contacted' || value === 'Follow-up 1') && p.statusPhase !== value;
@@ -699,6 +787,7 @@ export default function App() {
       return p;
     }));
     if (selectedProf?.id === profId) setSelectedProf(prev => ({ ...prev, [field]: value }));
+    if (isProgressMilestone) recordMomentumAction();
   };
 
   const handleDeleteProf = (profId) => {
@@ -730,9 +819,17 @@ export default function App() {
   };
 
   const handleUpdateScholarshipField = (schId, field, value) => {
+    const targetSch = scholarships.find((s) => s.id === schId);
+    const isProgressMilestone =
+      field === 'status' &&
+      targetSch &&
+      normalizeScholarshipStatus(targetSch.status) !== normalizeScholarshipStatus(value) &&
+      ['Planning to Apply', 'Preparing Documents', 'Application Submitted'].includes(normalizeScholarshipStatus(value));
+
     setScholarships((prev) =>
       prev.map((s) => (s.id === schId ? normalizeScholarshipRecord({ ...s, [field]: value }) : s))
     );
+    if (isProgressMilestone) recordMomentumAction();
   };
 
   const handleToggleScholarshipFavorite = (schId) => {
@@ -777,14 +874,18 @@ export default function App() {
     const stage = normalizeScholarshipStatus(initialStage);
 
     if (existing) {
+      const nextStatus = initialStage !== 'Saved' ? stage : existing.status;
       const updated = normalizeScholarshipRecord({
         ...existing,
         ...schData,
         id: existing.id,
-        status: initialStage !== 'Saved' ? stage : existing.status,
+        status: nextStatus,
         isFavorite: schData.isFavorite !== undefined ? schData.isFavorite : existing.isFavorite,
       });
       setScholarships((prev) => prev.map((s) => (s.id === existing.id ? updated : s)));
+      if (initialStage !== 'Saved' && normalizeScholarshipStatus(existing.status) !== stage) {
+        recordMomentumAction();
+      }
       return updated;
     }
 
@@ -799,6 +900,7 @@ export default function App() {
       officialUrl: schData?.officialUrl || schData?.portalUrl || '',
     });
     setScholarships((prev) => [...prev, created]);
+    recordMomentumAction();
     return created;
   };
 
@@ -1214,6 +1316,7 @@ export default function App() {
     const draftText = await fetchFromGemini(prompt, systemPrompt);
     setDrafts(prev => ({ ...prev, [profId]: draftText }));
     if (prof.statusPhase === 'Lead') handleProfUpdate(profId, 'statusPhase', 'Draft Ready');
+    recordMomentumAction();
     setIsDraftingEmail(false);
   };
 
@@ -1245,101 +1348,28 @@ export default function App() {
   };
 
   // --- VIEWS ---
-  const renderDashboard = () => {
-    const totalLeads = professors.length;
-    const contacted = professors.filter(p => ['Contacted', 'Follow-up 1', 'Replied', 'Accepted', 'Rejected'].includes(p.statusPhase)).length;
-    const replied = professors.filter(p => ['Replied', 'Accepted'].includes(p.statusPhase)).length;
-    const followUps = professors.filter(p => isNeedsFollowUp(p)).length;
-    const awaiting = contacted - replied - followUps;
-    const activeSchols = scholarships.filter(
-      (s) =>
-        !isScholarshipClosed(s, nowTs) &&
-        ['Planning to Apply', 'Preparing Documents', 'Application Submitted'].includes(
-          normalizeScholarshipStatus(s.status)
-        )
-    ).length;
-    const urgentScholarships = scholarships
-      .filter((s) => !isScholarshipClosed(s, nowTs))
-      .map((s) => ({ sch: s, info: getDeadlineReminderInfo(s, nowTs) }))
-      .filter(({ info }) => info.type === 'urgent');
-
-    const replyPct = contacted > 0 ? ((replied / contacted) * 100) : 0;
-    const followUpPct = contacted > 0 ? ((followUps / contacted) * 100) : 0;
-    const pieGradient = `conic-gradient(#10b981 0% ${replyPct}%, #f59e0b ${replyPct}% ${replyPct + followUpPct}%, #334155 ${replyPct + followUpPct}% 100%)`;
-
-    return (
-      <div className="space-y-6 animate-in fade-in duration-500">
-        <h2 className="text-2xl font-bold text-slate-100">Command Center</h2>
-
-        {urgentScholarships.length > 0 && (
-          <div className="bg-amber-500/10 border border-amber-500/30 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-            <div className="flex items-start gap-3">
-              <Bell size={18} className="text-amber-400 shrink-0 mt-0.5" />
-              <div className="text-xs">
-                <p className="font-bold text-amber-200">
-                  {urgentScholarships.length} Scholarship Deadline{urgentScholarships.length > 1 ? 's' : ''} Closing Within 14 Days
-                </p>
-                <p className="text-slate-300 mt-0.5">
-                  {urgentScholarships.slice(0, 2).map(({ sch, info }) => `${sch.name} (${info.label})`).join(' · ')}
-                </p>
-              </div>
-            </div>
-            <button
-              type="button"
-              onClick={() => setActiveTab('scholarships')}
-              className="text-xs font-bold text-amber-300 hover:text-amber-200 flex items-center whitespace-nowrap shrink-0"
-            >
-              Open Scholarships <ChevronRight size={14} className="ml-1" />
-            </button>
-          </div>
-        )}
-
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-          <div className="bg-slate-900 p-5 rounded-xl border border-slate-800 shadow-lg flex items-center space-x-4">
-            <div className="p-3 bg-blue-500/10 text-blue-400 rounded-lg shrink-0"><Send size={24} /></div>
-            <div><p className="text-sm text-slate-400 font-medium">Emails Sent</p><p className="text-2xl font-bold text-slate-100 tabular-nums">{contacted}</p></div>
-          </div>
-          <div className="bg-slate-900 p-5 rounded-xl border border-slate-800 shadow-lg flex items-center space-x-4">
-            <div className="p-3 bg-emerald-500/10 text-emerald-400 rounded-lg shrink-0"><CheckCircle size={24} /></div>
-            <div><p className="text-sm text-slate-400 font-medium">Replies</p><p className="text-2xl font-bold text-slate-100 tabular-nums">{replied}</p></div>
-          </div>
-          <div className="bg-slate-900 p-5 rounded-xl border border-slate-800 shadow-lg flex items-center space-x-4">
-            <div className="p-3 bg-amber-500/10 text-amber-400 rounded-lg shrink-0"><Clock size={24} /></div>
-            <div><p className="text-sm text-slate-400 font-medium">Follow-ups Needed</p><p className="text-2xl font-bold text-slate-100 tabular-nums">{followUps}</p></div>
-          </div>
-          <div className="bg-slate-900 p-5 rounded-xl border border-slate-800 shadow-lg flex items-center space-x-4">
-            <div className="p-3 bg-purple-500/10 text-purple-400 rounded-lg shrink-0"><TrendingUp size={24} /></div>
-            <div><p className="text-sm text-slate-400 font-medium">Reply Rate</p><p className="text-2xl font-bold text-slate-100 tabular-nums">{replyPct.toFixed(1)}%</p></div>
-          </div>
-          <div className="bg-slate-900 p-5 rounded-xl border border-slate-800 shadow-lg flex items-center space-x-4">
-            <div className="p-3 bg-indigo-500/10 text-indigo-400 rounded-lg shrink-0"><User size={24} /></div>
-            <div><p className="text-sm text-slate-400 font-medium">Total Prof Leads</p><p className="text-2xl font-bold text-slate-100 tabular-nums">{totalLeads}</p></div>
-          </div>
-          <div className="bg-slate-900 p-5 rounded-xl border border-slate-800 shadow-lg flex items-center space-x-4">
-            <div className="p-3 bg-pink-500/10 text-pink-400 rounded-lg shrink-0"><GraduationCap size={24} /></div>
-            <div><p className="text-sm text-slate-400 font-medium">Active Scholarships</p><p className="text-2xl font-bold text-slate-100 tabular-nums">{activeSchols}</p></div>
-          </div>
-        </div>
-
-        <div className="bg-slate-900 p-6 md:p-8 rounded-xl border border-slate-800 shadow-lg mt-8 flex flex-col md:flex-row items-center justify-between gap-8">
-          <div className="w-full md:w-1/2">
-            <h3 className="text-lg font-bold text-slate-100 flex items-center mb-2"><PieChart size={20} className="mr-2 text-indigo-400" />Outreach Pipeline</h3>
-            <p className="text-sm text-slate-400 mb-6">A visual breakdown of your sent emails and current conversion status.</p>
-            <div className="space-y-3">
-              <div className="flex items-center justify-between"><div className="flex items-center"><div className="w-3 h-3 rounded-full bg-emerald-500 mr-2 shrink-0"></div><span className="text-sm font-medium text-slate-300">Replies Received</span></div><span className="text-sm font-bold text-slate-100">{replied}</span></div>
-              <div className="flex items-center justify-between"><div className="flex items-center"><div className="w-3 h-3 rounded-full bg-amber-500 mr-2 shrink-0"></div><span className="text-sm font-medium text-slate-300">Follow-up Needed</span></div><span className="text-sm font-bold text-slate-100">{followUps}</span></div>
-              <div className="flex items-center justify-between"><div className="flex items-center"><div className="w-3 h-3 rounded-full bg-slate-600 mr-2 shrink-0"></div><span className="text-sm font-medium text-slate-300">Awaiting Response</span></div><span className="text-sm font-bold text-slate-100">{awaiting > 0 ? awaiting : 0}</span></div>
-            </div>
-          </div>
-          <div className="w-full md:w-1/2 flex justify-center">
-            <div className="w-48 h-48 rounded-full shadow-lg transform hover:scale-105 transition-transform duration-300 relative" style={{ background: pieGradient }}>
-              <div className="w-24 h-24 bg-slate-950 rounded-full absolute top-1/2 left-1/2 transform -translate-x-1/2 -translate-y-1/2 shadow-inner flex items-center justify-center flex-col border border-slate-800"><span className="text-2xl font-bold text-slate-100">{contacted}</span><span className="text-[10px] uppercase font-bold text-slate-500">Sent</span></div>
-            </div>
-          </div>
-        </div>
-      </div>
-    );
-  };
+  const renderDashboard = () => (
+    <CommandDashboard
+      professors={professors}
+      targetUniversities={targetUniversities}
+      scholarships={scholarships}
+      scholarshipDiscoveryState={scholarshipDiscoveryState}
+      vaultProfile={buildVaultProfilePayload()}
+      missingVaultCount={missingVaultRequirements.length}
+      missingScholarshipCount={missingScholarshipRequirements.length}
+      nowTs={nowTs}
+      isNeedsFollowUp={isNeedsFollowUp}
+      momentumStats={getActiveMomentumStats()}
+      onOpenScholarships={openScholarshipsTab}
+      onOpenOutreach={() => setActiveTab('outreach')}
+      onOpenUniversities={() => setActiveTab('universities')}
+      onOpenVault={() => setActiveTab('vault')}
+      onSelectProf={(prof) => {
+        setActiveTab('outreach');
+        setSelectedProf(prof);
+      }}
+    />
+  );
 
   const renderKanban = () => {
     const filteredProfessors = professors.filter(p =>
@@ -2231,6 +2261,8 @@ export default function App() {
           {activeTab === 'outreach' && renderKanban()}
           {activeTab === 'scholarships' && (
             <ScholarshipWorkspace
+              key={scholarshipTabNonce}
+              initialSubTab={scholarshipSubTab}
               savedScholarships={scholarships}
               discoveryState={scholarshipDiscoveryState}
               isDiscovering={isDiscoveringScholarships}
