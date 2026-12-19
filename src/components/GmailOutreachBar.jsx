@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   AlertTriangle, CheckCircle, ExternalLink, FileText, Loader2,
   Mail, Paperclip, Search, Send, X, LogOut
@@ -36,6 +37,7 @@ export default function GmailOutreachBar({
   prof,
   draftText = '',
   onEmailChange,
+  onDraftChange,
   onEmailSent,
   onFindEmail,
 }) {
@@ -45,10 +47,14 @@ export default function GmailOutreachBar({
   const [isSavingDraft, setIsSavingDraft] = useState(false);
   const [isSending, setIsSending] = useState(false);
   const [showConfirmModal, setShowConfirmModal] = useState(false);
+  const [modalTo, setModalTo] = useState('');
+  const [modalSubject, setModalSubject] = useState('');
+  const [modalBody, setModalBody] = useState('');
+  const [modalError, setModalError] = useState(null); // { text, needsReconnect }
   const [customSubject, setCustomSubject] = useState('');
   const [subjectDirtyForProf, setSubjectDirtyForProf] = useState('');
   const [attachments, setAttachments] = useState([]);
-  const [statusNotice, setStatusNotice] = useState(null); // { type: 'success' | 'error' | 'info', text, link?, linkLabel? }
+  const [statusNotice, setStatusNotice] = useState(null); // { type: 'success' | 'error' | 'info', text, link?, linkLabel?, needsReconnect? }
   const fileInputRef = useRef(null);
 
   useEffect(() => {
@@ -120,11 +126,13 @@ export default function GmailOutreachBar({
     try {
       const res = await connectGmail();
       setGmailState({ connected: true, email: res.email });
-      setStatusNotice({ type: 'success', text: `Connected Gmail account: ${res.email}` });
+      setModalError(null);
+      setStatusNotice({ type: 'success', text: `Connected Gmail (${res.email}) with Draft & Send permission.` });
     } catch (err) {
       setStatusNotice({
         type: 'error',
         text: err?.message || 'Google sign-in was cancelled or blocked. Please allow pop-ups and try again.',
+        needsReconnect: err?.code === 'INSUFFICIENT_SCOPE',
       });
     } finally {
       setIsConnecting(false);
@@ -181,10 +189,18 @@ export default function GmailOutreachBar({
         linkLabel: 'Open Gmail Drafts',
       });
     } catch (err) {
-      if (err?.code === 'TOKEN_EXPIRED' || err?.code === 'NOT_CONNECTED') {
+      const needsReconnect =
+        err?.code === 'TOKEN_EXPIRED' ||
+        err?.code === 'NOT_CONNECTED' ||
+        err?.code === 'INSUFFICIENT_SCOPE';
+      if (needsReconnect) {
         setGmailState({ connected: false, email: null });
       }
-      setStatusNotice({ type: 'error', text: err?.message || 'Could not save Gmail draft.' });
+      setStatusNotice({
+        type: 'error',
+        text: err?.message || 'Could not save Gmail draft.',
+        needsReconnect,
+      });
     } finally {
       setIsSavingDraft(false);
     }
@@ -192,8 +208,13 @@ export default function GmailOutreachBar({
 
   const handleOpenSendConfirm = () => {
     setStatusNotice(null);
+    setModalError(null);
     if (!gmailState.connected) {
-      setStatusNotice({ type: 'info', text: 'Connect Gmail above first to send directly from ScholarBridge.' });
+      setStatusNotice({
+        type: 'info',
+        text: 'Connect Gmail above first to send directly from ScholarBridge.',
+        needsReconnect: true,
+      });
       return;
     }
     if (!hasDraft) {
@@ -204,40 +225,67 @@ export default function GmailOutreachBar({
       setStatusNotice({ type: 'error', text: 'Enter the professor’s valid email address in the "To" field first.' });
       return;
     }
+    setModalTo(recipientEmail);
+    setModalSubject(activeSubject);
+    setModalBody(activeBody);
     setShowConfirmModal(true);
   };
 
   const handleConfirmSend = async () => {
+    const finalTo = modalTo.trim();
+    const finalSubject = modalSubject.trim();
+    const finalBody = modalBody;
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(finalTo)) {
+      setModalError({ text: 'Please enter a valid recipient email address in the "To" field.', needsReconnect: false });
+      return;
+    }
+    if (!finalBody.trim()) {
+      setModalError({ text: 'Email message cannot be empty.', needsReconnect: false });
+      return;
+    }
+
     setIsSending(true);
     setStatusNotice(null);
+    setModalError(null);
     try {
       await sendGmailMessage({
-        to: recipientEmail,
-        subject: activeSubject,
-        body: activeBody,
+        to: finalTo,
+        subject: finalSubject,
+        body: finalBody,
         attachments,
       });
+      if (finalTo !== recipientEmail) onEmailChange?.(finalTo);
+      if (finalSubject !== activeSubject) {
+        setSubjectDirtyForProf(prof?.id || '');
+        setCustomSubject(finalSubject);
+      }
+      if (finalBody !== activeBody || finalSubject !== activeSubject) {
+        onDraftChange?.(finalSubject ? `Subject: ${finalSubject}\n\n${finalBody}` : finalBody);
+      }
       setShowConfirmModal(false);
       setAttachments([]);
       onEmailSent?.();
       setStatusNotice({
         type: 'success',
-        text: `Email sent to ${recipientEmail}! Status updated to Contacted.`,
+        text: `Email sent to ${finalTo}! Status updated to Contacted.`,
         link: 'https://mail.google.com/mail/u/0/#sent',
         linkLabel: 'View in Gmail Sent',
       });
     } catch (err) {
-      if (err?.code === 'TOKEN_EXPIRED' || err?.code === 'NOT_CONNECTED') {
+      const needsReconnect =
+        err?.code === 'TOKEN_EXPIRED' ||
+        err?.code === 'NOT_CONNECTED' ||
+        err?.code === 'INSUFFICIENT_SCOPE';
+      if (needsReconnect) {
         setGmailState({ connected: false, email: null });
-        setShowConfirmModal(false);
       }
-      setStatusNotice({ type: 'error', text: err?.message || 'Failed to send email via Gmail.' });
+      const message = err?.message || 'Failed to send email via Gmail.';
+      setModalError({ text: message, needsReconnect });
+      setStatusNotice({ type: 'error', text: message, needsReconnect });
     } finally {
       setIsSending(false);
     }
   };
-
-  const mentionsAttachment = /attach(ed|ment|ing)|cv|resume/i.test(activeBody);
 
   return (
     <div className="bg-slate-950 border border-slate-800 rounded-xl p-3.5 space-y-3">
@@ -436,25 +484,38 @@ export default function GmailOutreachBar({
           ) : (
             <AlertTriangle size={13} className="shrink-0 mt-0.5" />
           )}
-          <div className="space-y-1 min-w-0">
+          <div className="space-y-1.5 min-w-0">
             <p className="leading-snug">{statusNotice.text}</p>
-            {statusNotice.link && (
-              <a
-                href={statusNotice.link}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="inline-flex items-center gap-1 font-bold underline text-white/90 hover:text-white"
-              >
-                {statusNotice.linkLabel} <ExternalLink size={11} />
-              </a>
-            )}
+            <div className="flex flex-wrap items-center gap-3">
+              {statusNotice.link && (
+                <a
+                  href={statusNotice.link}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 font-bold underline text-white/90 hover:text-white"
+                >
+                  {statusNotice.linkLabel} <ExternalLink size={11} />
+                </a>
+              )}
+              {statusNotice.needsReconnect && (
+                <button
+                  type="button"
+                  disabled={isConnecting}
+                  onClick={handleConnect}
+                  className="inline-flex items-center gap-1 font-bold px-2.5 py-1 rounded bg-white text-slate-900 hover:bg-slate-100 transition-colors disabled:opacity-60"
+                >
+                  {isConnecting ? <Loader2 size={11} className="animate-spin" /> : <GoogleGIcon />}
+                  Reconnect Gmail
+                </button>
+              )}
+            </div>
           </div>
         </div>
       )}
 
-      {/* Mandatory Explicit Confirmation Modal Before Sending */}
-      {showConfirmModal && (
-        <div className="fixed inset-0 z-[70] flex items-center justify-center p-4 bg-slate-950/85 backdrop-blur-sm">
+      {/* Mandatory Explicit Confirmation Modal Before Sending (portaled to body above side drawer) */}
+      {showConfirmModal && typeof document !== 'undefined' && createPortal(
+        <div className="fixed inset-0 z-[100] flex items-center justify-center p-4 bg-slate-950/85 backdrop-blur-sm">
           <div className="bg-slate-900 border border-slate-700 rounded-2xl w-full max-w-lg shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">
             <div className="p-4 border-b border-slate-800 bg-slate-950 flex items-center justify-between gap-2">
               <h4 className="font-bold text-sm text-slate-100 flex items-center gap-2">
@@ -463,7 +524,10 @@ export default function GmailOutreachBar({
               <button
                 type="button"
                 disabled={isSending}
-                onClick={() => setShowConfirmModal(false)}
+                onClick={() => {
+                  setModalError(null);
+                  setShowConfirmModal(false);
+                }}
                 className="text-slate-400 hover:text-white p-1"
                 aria-label="Close confirmation"
               >
@@ -472,19 +536,62 @@ export default function GmailOutreachBar({
             </div>
 
             <div className="p-5 space-y-3 overflow-y-auto text-xs">
-              <div className="bg-slate-950 border border-slate-800 rounded-lg p-3 space-y-1.5">
-                <p><span className="text-slate-500 font-bold uppercase text-[10px] mr-2">From:</span> <span className="text-slate-200">{gmailState.email}</span></p>
-                <p><span className="text-slate-500 font-bold uppercase text-[10px] mr-2">To:</span> <span className="text-emerald-300 font-semibold">{recipientEmail}</span></p>
-                <p><span className="text-slate-500 font-bold uppercase text-[10px] mr-2">Subject:</span> <span className="text-slate-100 font-semibold">{activeSubject}</span></p>
+              <div className="bg-slate-950 border border-slate-800 rounded-lg p-3 space-y-2">
+                <div className="flex items-center gap-2">
+                  <span className="text-slate-500 font-bold uppercase text-[10px] w-14 shrink-0">From:</span>
+                  <span className="text-slate-200 truncate">{gmailState.email || 'Not connected'}</span>
+                </div>
+                <div className="flex items-center gap-2">
+                  <label htmlFor="gmail-confirm-to" className="text-slate-500 font-bold uppercase text-[10px] w-14 shrink-0">To:</label>
+                  <input
+                    id="gmail-confirm-to"
+                    type="email"
+                    value={modalTo}
+                    onChange={(e) => setModalTo(e.target.value)}
+                    placeholder="professor@university.edu"
+                    className="flex-1 min-w-0 bg-slate-900 border border-slate-700 rounded px-2.5 py-1 text-xs text-emerald-300 font-semibold focus:border-indigo-500 outline-none"
+                  />
+                </div>
+                <div className="flex items-center gap-2">
+                  <label htmlFor="gmail-confirm-subject" className="text-slate-500 font-bold uppercase text-[10px] w-14 shrink-0">Subject:</label>
+                  <input
+                    id="gmail-confirm-subject"
+                    type="text"
+                    value={modalSubject}
+                    onChange={(e) => setModalSubject(e.target.value)}
+                    placeholder="Email subject line"
+                    className="flex-1 min-w-0 bg-slate-900 border border-slate-700 rounded px-2.5 py-1 text-xs text-slate-100 font-semibold focus:border-indigo-500 outline-none"
+                  />
+                </div>
                 {attachments.length > 0 && (
-                  <p>
-                    <span className="text-slate-500 font-bold uppercase text-[10px] mr-2">Attachments:</span>
-                    <span className="text-indigo-300">{attachments.map((f) => f.name).join(', ')}</span>
-                  </p>
+                  <div className="flex items-start gap-2 pt-0.5">
+                    <span className="text-slate-500 font-bold uppercase text-[10px] w-14 shrink-0 mt-0.5">Files:</span>
+                    <span className="text-indigo-300 break-words">{attachments.map((f) => f.name).join(', ')}</span>
+                  </div>
                 )}
               </div>
 
-              {mentionsAttachment && attachments.length === 0 && (
+              {modalError && (
+                <div className="bg-rose-500/15 border border-rose-500/40 text-rose-200 rounded-lg px-3 py-2.5 text-[11px] flex items-start gap-2">
+                  <AlertTriangle size={14} className="text-rose-400 shrink-0 mt-0.5" />
+                  <div className="space-y-2 min-w-0">
+                    <p className="leading-snug font-semibold">{modalError.text}</p>
+                    {modalError.needsReconnect && (
+                      <button
+                        type="button"
+                        disabled={isConnecting}
+                        onClick={handleConnect}
+                        className="inline-flex items-center gap-1.5 font-bold px-3 py-1.5 rounded-md bg-white text-slate-900 hover:bg-slate-100 transition-colors disabled:opacity-60"
+                      >
+                        {isConnecting ? <Loader2 size={12} className="animate-spin" /> : <GoogleGIcon />}
+                        Reconnect Gmail & Grant Permission
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {/attach(ed|ment|ing)|cv|resume/i.test(modalBody) && attachments.length === 0 && (
                 <div className="bg-amber-500/10 border border-amber-500/35 text-amber-200 rounded-lg px-3 py-2 text-[11px] flex items-start gap-2">
                   <AlertTriangle size={13} className="text-amber-400 shrink-0 mt-0.5" />
                   <span>Your email mentions an attachment or CV, but no file is attached yet. You can cancel to attach your PDF or send as-is.</span>
@@ -492,10 +599,16 @@ export default function GmailOutreachBar({
               )}
 
               <div>
-                <p className="text-[10px] text-slate-500 uppercase font-bold mb-1">Message Preview</p>
-                <pre className="bg-slate-950 border border-slate-800 rounded-lg p-3 text-xs text-slate-300 whitespace-pre-wrap font-mono max-h-56 overflow-y-auto leading-relaxed">
-                  {activeBody}
-                </pre>
+                <div className="flex items-center justify-between gap-2 mb-1">
+                  <label htmlFor="gmail-confirm-body" className="text-[10px] text-slate-500 uppercase font-bold">Edit Message Before Sending</label>
+                  <span className="text-[10px] text-slate-500">Changes save automatically when sent</span>
+                </div>
+                <textarea
+                  id="gmail-confirm-body"
+                  value={modalBody}
+                  onChange={(e) => setModalBody(e.target.value)}
+                  className="w-full h-60 bg-slate-950 border border-slate-700 focus:border-indigo-500 rounded-lg p-3 text-xs text-slate-200 font-mono leading-relaxed outline-none resize-y"
+                />
               </div>
             </div>
 
@@ -503,14 +616,17 @@ export default function GmailOutreachBar({
               <button
                 type="button"
                 disabled={isSending}
-                onClick={() => setShowConfirmModal(false)}
+                onClick={() => {
+                  setModalError(null);
+                  setShowConfirmModal(false);
+                }}
                 className="px-4 py-2 rounded-lg text-xs font-bold bg-slate-800 hover:bg-slate-700 text-slate-200 transition-colors disabled:opacity-50"
               >
                 Cancel
               </button>
               <button
                 type="button"
-                disabled={isSending}
+                disabled={isSending || !gmailState.connected || !modalBody.trim()}
                 onClick={handleConfirmSend}
                 className="px-4 py-2 rounded-lg text-xs font-bold bg-emerald-600 hover:bg-emerald-500 text-white inline-flex items-center gap-1.5 transition-colors disabled:opacity-50"
               >
@@ -519,7 +635,8 @@ export default function GmailOutreachBar({
               </button>
             </div>
           </div>
-        </div>
+        </div>,
+        document.body
       )}
     </div>
   );

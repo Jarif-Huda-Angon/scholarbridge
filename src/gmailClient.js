@@ -41,8 +41,27 @@ function createGoogleProvider() {
   for (const scope of GMAIL_SCOPES) {
     provider.addScope(scope);
   }
-  provider.setCustomParameters({ prompt: 'select_account' });
+  // Force consent screen so Google always presents the Gmail compose/send permission checkbox
+  // instead of returning a cached token missing the gmail.compose scope.
+  provider.setCustomParameters({ prompt: 'consent select_account' });
   return provider;
+}
+
+async function verifyGrantedGmailScope(accessToken) {
+  try {
+    const res = await fetch(`https://oauth2.googleapis.com/tokeninfo?access_token=${encodeURIComponent(accessToken)}`);
+    if (!res.ok) return true; // Do not block on transient tokeninfo failures
+    const info = await res.json().catch(() => ({}));
+    const granted = String(info?.scope || '').split(/\s+/).filter(Boolean);
+    if (granted.length === 0) return true;
+    return granted.some((s) =>
+      s === 'https://www.googleapis.com/auth/gmail.compose' ||
+      s === 'https://www.googleapis.com/auth/gmail.modify' ||
+      s === 'https://mail.google.com/'
+    );
+  } catch {
+    return true;
+  }
 }
 
 export function initGmailAuth(onStateChange) {
@@ -75,6 +94,17 @@ export async function connectGmail() {
     const credential = GoogleAuthProvider.credentialFromResult(result);
     if (!credential?.accessToken) {
       throw new Error('Could not retrieve a Gmail access token. Please try connecting again.');
+    }
+    const hasComposeScope = await verifyGrantedGmailScope(credential.accessToken);
+    if (!hasComposeScope) {
+      cachedAccessToken = null;
+      cachedUserEmail = null;
+      await signOut(auth).catch(() => {});
+      const err = new Error(
+        'Gmail permission was not granted. Please click Sign in with Google again and allow permission to manage drafts and send emails.'
+      );
+      err.code = 'INSUFFICIENT_SCOPE';
+      throw err;
     }
     cachedAccessToken = credential.accessToken;
     cachedUserEmail = result.user?.email || '';
@@ -265,8 +295,26 @@ async function callGmailApi(endpoint, payload) {
 
   const data = await response.json().catch(() => ({}));
   if (!response.ok) {
-    const message = data?.error?.message || `Gmail request failed (${response.status}).`;
-    throw new Error(message);
+    const rawMessage = String(data?.error?.message || '');
+    const reason = String(data?.error?.errors?.[0]?.reason || data?.error?.status || '');
+    if (
+      response.status === 403 &&
+      (rawMessage.toLowerCase().includes('insufficient authentication scope') ||
+        reason === 'insufficientPermissions' ||
+        reason === 'PERMISSION_DENIED')
+    ) {
+      cachedAccessToken = null;
+      cachedUserEmail = null;
+      const err = new Error(
+        'Gmail permission was missing on this session. Click Reconnect Gmail and check the box to allow drafts and sending emails.'
+      );
+      err.code = 'INSUFFICIENT_SCOPE';
+      throw err;
+    }
+    if (response.status === 413) {
+      throw new Error('Your email + attachment is too large for Gmail API. Try a smaller PDF (under 5 MB) or use Open in Gmail.');
+    }
+    throw new Error(rawMessage || `Gmail request failed (${response.status}).`);
   }
 
   return data;

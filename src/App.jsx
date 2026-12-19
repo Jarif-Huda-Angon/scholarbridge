@@ -2827,6 +2827,7 @@ ${signOffName}${vaultQualification || vaultInstitution ? `\n${[vaultQualificatio
                 prof={selectedProf}
                 draftText={drafts[selectedProf.id] || ''}
                 onEmailChange={(email) => handleProfUpdate(selectedProf.id, 'email', email)}
+                onDraftChange={(nextDraft) => setDrafts((prev) => ({ ...prev, [selectedProf.id]: nextDraft }))}
                 onEmailSent={() => handleProfUpdate(selectedProf.id, 'statusPhase', 'Contacted')}
                 onFindEmail={handleFindProfEmail}
               />
