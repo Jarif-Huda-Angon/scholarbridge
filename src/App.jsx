@@ -527,6 +527,7 @@ export default function App() {
   const [showDraftGoalMenu, setShowDraftGoalMenu] = useState(false);
   const [copyNotice, setCopyNotice] = useState('');
   const [syncState, setSyncState] = useState('saved');
+  const [vaultSaveNotice, setVaultSaveNotice] = useState(null);
   const [lastSyncedAt, setLastSyncedAt] = useState(() => {
     if (isFirebaseConfigured) return null;
     const localUser = getStoredLocalUser();
@@ -615,8 +616,22 @@ export default function App() {
     setVaultData({ ...EMPTY_VAULT });
   };
 
-  const persistWorkspaceNow = async () => {
-    if (!currentUser) return;
+  const showVaultSaveConfirmation = (status, message, at = Date.now()) => {
+    setVaultSaveNotice({ status, message, at });
+    if (window.__vaultSaveNoticeTimer) clearTimeout(window.__vaultSaveNoticeTimer);
+    window.__vaultSaveNoticeTimer = setTimeout(() => {
+      setVaultSaveNotice((prev) => (prev && prev.at === at ? null : prev));
+    }, 4500);
+  };
+
+  const persistWorkspaceNow = async (options = {}) => {
+    const showConfirm = Boolean(options?.showConfirm);
+    if (!currentUser) {
+      if (showConfirm) {
+        showVaultSaveConfirmation('error', 'Please sign in before saving your Document Vault.');
+      }
+      return false;
+    }
     setSyncState('saving');
     const syncTimestamp = Date.now();
     const payload = {
@@ -634,18 +649,42 @@ export default function App() {
         await setDoc(doc(db, "users", currentUser.uid), payload, { merge: true });
         setLastSyncedAt(syncTimestamp);
         setSyncState('saved');
+        if (showConfirm) {
+          showVaultSaveConfirmation(
+            'saved',
+            'Document Vault saved & synced across AI Discovery, Email Drafter, and Application Chats.',
+            syncTimestamp
+          );
+        }
+        return true;
       } catch (error) {
         console.error("Cloud Sync Error:", error);
         setSyncState('error');
+        if (showConfirm) {
+          showVaultSaveConfirmation('error', 'Could not save to cloud sync. Please check your connection and retry.', syncTimestamp);
+        }
+        return false;
       }
     } else {
       try {
         localStorage.setItem(`${LOCAL_DATA_PREFIX}${currentUser.uid}`, JSON.stringify(payload));
         setLastSyncedAt(syncTimestamp);
         setSyncState('saved');
+        if (showConfirm) {
+          showVaultSaveConfirmation(
+            'saved',
+            'Document Vault saved locally & synced across AI Discovery, Email Drafter, and Application Chats.',
+            syncTimestamp
+          );
+        }
+        return true;
       } catch (error) {
         console.error("Local Sync Error:", error);
         setSyncState('error');
+        if (showConfirm) {
+          showVaultSaveConfirmation('error', 'Could not save Document Vault (browser storage may be full).', syncTimestamp);
+        }
+        return false;
       }
     }
   };
@@ -1112,8 +1151,8 @@ export default function App() {
   const buildVaultProfilePayload = () => ({
     fullName: vaultData.fullName || '',
     nationality: vaultData.nationality || '',
-    residenceCountry: vaultData.residenceCountry || '',
-    currentStudyCountry: vaultData.currentStudyCountry || '',
+    residenceCountry: vaultData.nationality || '',
+    currentStudyCountry: vaultData.nationality || '',
     highestQualification: vaultData.highestQualification || '',
     currentDegreeLevel: vaultData.currentDegreeLevel || '',
     academicDiscipline: vaultData.academicDiscipline || '',
@@ -1877,33 +1916,97 @@ ${signOffName}${vaultQualification || vaultInstitution ? `\n${[vaultQualificatio
     const completedCount = vaultRequirements.filter((r) => r.met).length;
     const scholarshipCompletedCount = scholarshipProfileRequirements.filter((r) => r.met).length;
     const isScholarshipProfileReady = missingScholarshipRequirements.length === 0;
+    const justSaved = vaultSaveNotice?.status === 'saved';
     const syncLabel =
       syncState === 'saving'
-        ? 'Saving...'
+        ? 'Saving Vault...'
         : syncState === 'error'
-          ? 'Retry Sync'
-          : lastSyncedAt
-            ? `Saved · ${new Date(lastSyncedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`
-            : 'Save & Sync Now';
+          ? 'Retry Save'
+          : justSaved
+            ? 'Saved!'
+            : 'Save Document Vault';
+    const formattedLastSaved = lastSyncedAt
+      ? new Date(lastSyncedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+      : null;
 
     return (
       <div className="space-y-6 animate-in fade-in duration-500 max-w-6xl pb-12">
         <div className="flex flex-col md:flex-row justify-between md:items-end gap-4 mb-2">
-          <div><h2 className="text-2xl font-bold text-slate-100">Document Vault</h2><p className="text-slate-400 mt-1">Provide your context once. ScholarBridge syncs this profile across Professor Finder, University Scout, and Scholarship Eligibility Matching.</p></div>
-          <button
-            type="button"
-            onClick={persistWorkspaceNow}
-            disabled={syncState === 'saving'}
-            className={`px-6 py-2.5 rounded-lg text-sm font-bold shadow-lg transition-all flex items-center whitespace-nowrap shrink-0 ${
-              syncState === 'error'
-                ? 'bg-rose-600 hover:bg-rose-500 text-white'
-                : 'bg-emerald-600 hover:bg-emerald-500 text-white'
-            } disabled:opacity-60`}
-          >
-            {syncState === 'saving' ? <Loader2 size={18} className="mr-2 animate-spin" /> : <Save size={18} className="mr-2" />}
-            {syncLabel}
-          </button>
+          <div>
+            <h2 className="text-2xl font-bold text-slate-100">Document Vault</h2>
+            <p className="text-slate-400 mt-1">
+              Provide your context once. ScholarBridge syncs this profile across Professor Finder, University Scout, and Scholarship Eligibility Matching.
+            </p>
+          </div>
+          <div className="flex flex-col items-start md:items-end gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => persistWorkspaceNow({ showConfirm: true })}
+              disabled={syncState === 'saving'}
+              className={`px-6 py-2.5 rounded-lg text-sm font-bold shadow-lg transition-all flex items-center whitespace-nowrap cursor-pointer ${
+                syncState === 'error'
+                  ? 'bg-rose-600 hover:bg-rose-500 text-white'
+                  : justSaved
+                    ? 'bg-emerald-500 hover:bg-emerald-400 text-slate-950'
+                    : 'bg-indigo-600 hover:bg-indigo-500 text-white'
+              } disabled:opacity-60`}
+            >
+              {syncState === 'saving' ? (
+                <Loader2 size={18} className="mr-2 animate-spin" />
+              ) : justSaved ? (
+                <CheckCircle size={18} className="mr-2" />
+              ) : (
+                <Save size={18} className="mr-2" />
+              )}
+              {syncLabel}
+            </button>
+            {formattedLastSaved && (
+              <span className="text-[11px] text-slate-400 tabular-nums">
+                Last saved at {formattedLastSaved}
+              </span>
+            )}
+          </div>
         </div>
+
+        {/* Save Confirmation Banner */}
+        {vaultSaveNotice && (
+          <div
+            role="status"
+            aria-live="polite"
+            className={`rounded-xl border p-4 flex items-start justify-between gap-3 animate-in fade-in duration-300 ${
+              vaultSaveNotice.status === 'saved'
+                ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-100'
+                : 'bg-rose-500/15 border-rose-500/40 text-rose-100'
+            }`}
+          >
+            <div className="flex items-start gap-2.5 text-xs">
+              {vaultSaveNotice.status === 'saved' ? (
+                <CheckCircle size={17} className="text-emerald-400 shrink-0 mt-0.5" />
+              ) : (
+                <AlertTriangle size={17} className="text-rose-400 shrink-0 mt-0.5" />
+              )}
+              <div>
+                <p className="font-bold text-sm">
+                  {vaultSaveNotice.status === 'saved' ? 'Saved!' : 'Save Failed'}
+                </p>
+                <p className="text-slate-200 mt-0.5">
+                  {vaultSaveNotice.message}{' '}
+                  <span className="tabular-nums text-slate-300">
+                    ({new Date(vaultSaveNotice.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })})
+                  </span>
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setVaultSaveNotice(null)}
+              aria-label="Dismiss save message"
+              className="text-slate-300 hover:text-white p-1 shrink-0"
+            >
+              <X size={15} />
+            </button>
+          </div>
+        )}
 
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
           <div className={`rounded-xl border p-4 flex items-center justify-between gap-3 ${
@@ -1986,45 +2089,23 @@ ${signOffName}${vaultQualification || vaultInstitution ? `\n${[vaultQualificatio
             </div>
 
             <div>
-              <label className="text-xs font-bold text-slate-400 mb-1 flex justify-between">
+              <label className="text-xs font-bold text-slate-400 mb-1 flex justify-between gap-2">
                 <span>Nationality</span>
-                <span className="text-indigo-300">Scholarship Req</span>
+                <span className="text-indigo-300 whitespace-nowrap shrink-0">Scholarship Req</span>
               </label>
               <input
                 type="text"
                 value={vaultData.nationality || ''}
                 onChange={(e) => handleVaultChange('nationality', e.target.value)}
-                placeholder="e.g. Bangladeshi, Indian, Nigerian"
+                placeholder="e.g. Bangladesh, India, Nigeria"
                 className="w-full bg-slate-950 border border-slate-800 rounded-lg p-2.5 text-sm text-slate-200 focus:outline-none focus:border-indigo-500"
               />
             </div>
 
             <div>
-              <label className="text-xs font-bold text-slate-400 mb-1 block">Country of Residence</label>
-              <input
-                type="text"
-                value={vaultData.residenceCountry || ''}
-                onChange={(e) => handleVaultChange('residenceCountry', e.target.value)}
-                placeholder="e.g. Bangladesh"
-                className="w-full bg-slate-950 border border-slate-800 rounded-lg p-2.5 text-sm text-slate-200 focus:outline-none focus:border-indigo-500"
-              />
-            </div>
-
-            <div>
-              <label className="text-xs font-bold text-slate-400 mb-1 block">Current Country of Study</label>
-              <input
-                type="text"
-                value={vaultData.currentStudyCountry || ''}
-                onChange={(e) => handleVaultChange('currentStudyCountry', e.target.value)}
-                placeholder="e.g. Bangladesh"
-                className="w-full bg-slate-950 border border-slate-800 rounded-lg p-2.5 text-sm text-slate-200 focus:outline-none focus:border-indigo-500"
-              />
-            </div>
-
-            <div>
-              <label className="text-xs font-bold text-slate-400 mb-1 flex justify-between">
+              <label className="text-xs font-bold text-slate-400 mb-1 flex justify-between gap-2">
                 <span>Highest Completed Qualification</span>
-                <span className="text-indigo-300">Scholarship Req</span>
+                <span className="text-indigo-300 whitespace-nowrap shrink-0">Scholarship Req</span>
               </label>
               <input
                 type="text"
@@ -2326,6 +2407,78 @@ ${signOffName}${vaultQualification || vaultInstitution ? `\n${[vaultQualificatio
           </div>
         </div>
       </div>
+
+      {/* Bottom Save Bar */}
+      <div className="bg-slate-900 border border-slate-800 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div className="text-xs text-slate-400">
+          {justSaved ? (
+            <span className="text-emerald-300 font-semibold inline-flex items-center gap-1.5">
+              <CheckCircle size={15} className="text-emerald-400 shrink-0" />
+              All Document Vault changes are saved and synced.
+            </span>
+          ) : (
+            <span>Finished updating your profile or documents? Click save to confirm everything is stored.</span>
+          )}
+        </div>
+        <button
+          type="button"
+          onClick={() => persistWorkspaceNow({ showConfirm: true })}
+          disabled={syncState === 'saving'}
+          className={`px-6 py-2.5 rounded-lg text-sm font-bold shadow-lg transition-all inline-flex items-center justify-center whitespace-nowrap shrink-0 cursor-pointer ${
+            syncState === 'error'
+              ? 'bg-rose-600 hover:bg-rose-500 text-white'
+              : justSaved
+                ? 'bg-emerald-500 hover:bg-emerald-400 text-slate-950'
+                : 'bg-indigo-600 hover:bg-indigo-500 text-white'
+          } disabled:opacity-60`}
+        >
+          {syncState === 'saving' ? (
+            <Loader2 size={17} className="mr-2 animate-spin" />
+          ) : justSaved ? (
+            <CheckCircle size={17} className="mr-2" />
+          ) : (
+            <Save size={17} className="mr-2" />
+          )}
+          {syncLabel}
+        </button>
+      </div>
+
+      {/* Floating Saved Confirmation Toast */}
+      {vaultSaveNotice && (
+        <div
+          role="status"
+          aria-live="polite"
+          className={`fixed bottom-5 right-5 z-50 max-w-sm rounded-xl border px-4 py-3 shadow-2xl flex items-center gap-3 text-xs animate-in slide-in-from-bottom duration-300 ${
+            vaultSaveNotice.status === 'saved'
+              ? 'bg-slate-900 border-emerald-500/50 text-emerald-200'
+              : 'bg-slate-900 border-rose-500/50 text-rose-200'
+          }`}
+        >
+          {vaultSaveNotice.status === 'saved' ? (
+            <CheckCircle size={18} className="text-emerald-400 shrink-0" />
+          ) : (
+            <AlertTriangle size={18} className="text-rose-400 shrink-0" />
+          )}
+          <div className="min-w-0">
+            <p className="font-bold text-slate-100">
+              {vaultSaveNotice.status === 'saved' ? 'Document Vault Saved' : 'Could Not Save Vault'}
+            </p>
+            <p className="text-slate-300 mt-0.5 tabular-nums">
+              {vaultSaveNotice.status === 'saved'
+                ? `Saved at ${new Date(vaultSaveNotice.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}`
+                : vaultSaveNotice.message}
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => setVaultSaveNotice(null)}
+            aria-label="Close toast"
+            className="text-slate-400 hover:text-white shrink-0"
+          >
+            <X size={14} />
+          </button>
+        </div>
+      )}
       </div>
     );
   };
