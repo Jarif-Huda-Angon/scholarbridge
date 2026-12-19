@@ -38,6 +38,8 @@ export default function ScholarshipDetailsPage({
   readinessError,
   initialSection = 'overview',
   savedScholarships = [],
+  targetUniversities = [],
+  onAddProgramToCrm,
   vaultProfile = {},
   deepResearchState = null,
   isRunningDeepResearch = false,
@@ -260,7 +262,9 @@ export default function ScholarshipDetailsPage({
           scopeUmbrellaName={scholarship.name}
           vaultProfile={vaultProfile}
           savedScholarships={savedScholarships}
+          targetUniversities={targetUniversities}
           onSaveProgram={(record, stage) => onSaveScholarship(record, stage)}
+          onAddProgramToCrm={onAddProgramToCrm}
           onRunDeepResearch={onRunDeepResearch}
           deepResearchState={deepResearchState}
           isRunningDeepResearch={isRunningDeepResearch}

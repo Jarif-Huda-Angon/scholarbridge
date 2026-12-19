@@ -34,6 +34,8 @@ export default function ScholarshipWorkspace({
   onAskCounselor,
   onOpenManualModal,
   onSaveScholarship,
+  targetUniversities = [],
+  onAddProgramToCrm,
   onToggleFavorite,
   onUpdateScholarshipField,
   onDeleteScholarship,
@@ -310,6 +312,8 @@ export default function ScholarshipWorkspace({
         isSaved={activeScholarship.saved}
         initialSection={activeDetailsSection}
         savedScholarships={normalizedSaved}
+        targetUniversities={targetUniversities}
+        onAddProgramToCrm={onAddProgramToCrm}
         vaultProfile={vaultProfile}
         deepResearchState={programResearchState}
         isRunningDeepResearch={isRunningProgramResearch}
@@ -1194,7 +1198,9 @@ export default function ScholarshipWorkspace({
           scopeUmbrellaKey="all"
           vaultProfile={vaultProfile}
           savedScholarships={normalizedSaved}
+          targetUniversities={targetUniversities}
           onSaveProgram={(record, stage) => onSaveScholarship(record, stage)}
+          onAddProgramToCrm={onAddProgramToCrm}
           onRunDeepResearch={onRunProgramDeepResearch}
           deepResearchState={programResearchState}
           isRunningDeepResearch={isRunningProgramResearch}

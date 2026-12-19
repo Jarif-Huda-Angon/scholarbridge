@@ -19,6 +19,8 @@ import CommandDashboard from './components/CommandDashboard';
 import {
   SCHOLARSHIP_STATUSES,
   DEGREE_LEVEL_OPTIONS,
+  CURRENT_DEGREE_LEVEL_OPTIONS,
+  DEFAULT_PREFERRED_DESTINATIONS,
   DESTINATION_GROUPS,
   FUNDING_TYPE_OPTIONS,
   ENGLISH_TEST_OPTIONS,
@@ -29,6 +31,7 @@ import {
   normalizeScholarshipStatus,
   normalizeExternalUrl,
   parseMultiValueList,
+  subProgramToScholarshipRecord,
   toggleMultiValueItem,
 } from './utils/scholarships';
 
@@ -256,7 +259,7 @@ const LANGUAGE_FILTERS = [
 ];
 
 const GLOBAL_COUNTRIES = [
-  'United States', 'United Kingdom', 'Germany', 'Other European Countries',
+  'United States', 'Germany', 'Other European Countries', 'United Kingdom',
   'France', 'Netherlands', 'Sweden', 'Switzerland', 'Finland',
   'Italy', 'Denmark', 'Norway', 'Austria', 'Belgium',
   'Ireland', 'Spain', 'Portugal', 'Poland', 'Czech Republic', 'Hungary',
@@ -280,7 +283,7 @@ const EMPTY_VAULT = {
   englishScore: '',
   standardizedTestType: '',
   standardizedScore: '',
-  preferredDestinations: '',
+  preferredDestinations: DEFAULT_PREFERRED_DESTINATIONS,
   fundingPreference: '',
   ongoingResearch: '',
   cvText: '',
@@ -289,6 +292,23 @@ const EMPTY_VAULT = {
   googleScholar: '',
   github: '',
   customLinks: [],
+};
+
+const matchCurrentDegreeOption = (raw = '') => {
+  const cleaned = String(raw || '').toLowerCase().replace(/\./g, '').trim();
+  if (!cleaned) return '';
+  if (cleaned.startsWith('bsc') || cleaned.includes('bachelor')) return 'B.Sc';
+  if (cleaned.startsWith('mtech') || cleaned.includes('m tech')) return 'M.Tech';
+  if (cleaned.startsWith('msc') || cleaned.includes('master of science')) return 'M.Sc';
+  return '';
+};
+
+const hydrateVaultData = (raw = {}) => {
+  const merged = { ...EMPTY_VAULT, ...(raw || {}) };
+  if (!String(merged.preferredDestinations || '').trim()) {
+    merged.preferredDestinations = DEFAULT_PREFERRED_DESTINATIONS;
+  }
+  return merged;
 };
 
 const getVaultRequirements = (vault = {}) => [
@@ -474,9 +494,9 @@ export default function App() {
     return rawList.map(normalizeScholarshipRecord);
   });
   const [vaultData, setVaultData] = useState(() => {
-    if (isFirebaseConfigured) return { ...EMPTY_VAULT };
+    if (isFirebaseConfigured) return hydrateVaultData();
     const localUser = getStoredLocalUser();
-    return { ...EMPTY_VAULT, ...(getLocalWorkspace(localUser?.uid)?.vaultData || {}) };
+    return hydrateVaultData(getLocalWorkspace(localUser?.uid)?.vaultData);
   });
 
   // UI Selection & Filter State
@@ -574,7 +594,7 @@ export default function App() {
           setTargetCountries(data.targetCountries || initialCountries);
           setScholarships((data.scholarships || initialScholarships).map(normalizeScholarshipRecord));
           setDrafts(data.drafts || {});
-          if (data.vaultData) setVaultData({ ...EMPTY_VAULT, ...data.vaultData });
+          if (data.vaultData) setVaultData(hydrateVaultData(data.vaultData));
           if (data.lastSync) setLastSyncedAt(data.lastSync);
           setSyncState('saved');
           return;
@@ -598,7 +618,7 @@ export default function App() {
           setTargetCountries(data.targetCountries || initialCountries);
           setScholarships((data.scholarships || initialScholarships).map(normalizeScholarshipRecord));
           setDrafts(data.drafts || {});
-          if (data.vaultData) setVaultData({ ...EMPTY_VAULT, ...data.vaultData });
+          if (data.vaultData) setVaultData(hydrateVaultData(data.vaultData));
           if (data.lastSync) setLastSyncedAt(data.lastSync);
           setSyncState('saved');
           return;
@@ -993,6 +1013,51 @@ export default function App() {
     setScholarships((prev) => [...prev, created]);
     recordMomentumAction();
     return created;
+  };
+
+  const handleAddProgramToCrm = (prog) => {
+    if (!prog) return null;
+    const record = subProgramToScholarshipRecord(prog, 'Planning to Apply');
+    const savedScholarship = handleSaveDiscoveredScholarship(record, 'Planning to Apply');
+
+    const title = record.name;
+    const rawCountries = String(prog.countries || '').split(/[,;/]+/).map((c) => c.trim()).filter(Boolean);
+    const primaryCountry = rawCountries[0] || prog.countries || 'Europe';
+
+    const alreadyInUnis = targetUniversities.some(
+      (u) =>
+        (u.name && u.name.trim().toLowerCase() === title.trim().toLowerCase()) ||
+        (prog.programName && u.name && u.name.trim().toLowerCase() === String(prog.programName).trim().toLowerCase()) ||
+        (prog.officialUrl && u.officialUrl && u.officialUrl.trim().toLowerCase() === String(prog.officialUrl).trim().toLowerCase())
+    );
+
+    if (!alreadyInUnis) {
+      setTargetUniversities((prev) => [
+        ...prev,
+        {
+          id: `u${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          name: title,
+          country: primaryCountry,
+          department: Array.isArray(prog.targetFields) && prog.targetFields.length > 0
+            ? prog.targetFields.slice(0, 3).join(', ')
+            : (prog.umbrellaName || 'Graduate Program'),
+          ranking: prog.matchPercentage ? `${prog.matchPercentage}% Match` : '',
+          moiStatus: prog.moiStatus || '',
+          moiSummary: prog.moiRuleForNationality || prog.moiRule || '',
+          deadline: prog.deadline || '',
+          officialUrl: prog.officialUrl || '',
+        },
+      ]);
+    }
+
+    if (
+      primaryCountry &&
+      !targetCountries.some((c) => c.name?.trim().toLowerCase() === primaryCountry.trim().toLowerCase())
+    ) {
+      setTargetCountries((prev) => [...prev, { id: `c${Date.now()}_${Math.random().toString(36).slice(2, 5)}`, name: primaryCountry }]);
+    }
+
+    return savedScholarship;
   };
 
   const handleManualAddScholarship = (e) => {
@@ -2102,29 +2167,42 @@ ${signOffName}${vaultQualification || vaultInstitution ? `\n${[vaultQualificatio
               />
             </div>
 
-            <div>
-              <label className="text-xs font-bold text-slate-400 mb-1 flex justify-between gap-2">
-                <span>Highest Completed Qualification</span>
-                <span className="text-indigo-300 whitespace-nowrap shrink-0">Scholarship Req</span>
+            <div className="min-w-0">
+              <label className="text-xs font-bold text-slate-400 mb-1 flex items-end justify-between gap-2">
+                <span className="truncate">Highest Completed Qualification</span>
+                <span className="text-indigo-300 text-[11px] whitespace-nowrap shrink-0">Req</span>
               </label>
               <input
                 type="text"
                 value={vaultData.highestQualification || ''}
                 onChange={(e) => handleVaultChange('highestQualification', e.target.value)}
-                placeholder="e.g. B.Sc. in Computer Science"
+                placeholder="e.g. B.Sc in Computer Science & Engineering"
                 className="w-full bg-slate-950 border border-slate-800 rounded-lg p-2.5 text-sm text-slate-200 focus:outline-none focus:border-indigo-500"
               />
             </div>
 
-            <div>
-              <label className="text-xs font-bold text-slate-400 mb-1 block">Current Degree / Academic Level</label>
-              <input
-                type="text"
-                value={vaultData.currentDegreeLevel || ''}
-                onChange={(e) => handleVaultChange('currentDegreeLevel', e.target.value)}
-                placeholder="e.g. Final Year Undergraduate / MSc Graduate"
-                className="w-full bg-slate-950 border border-slate-800 rounded-lg p-2.5 text-sm text-slate-200 focus:outline-none focus:border-indigo-500"
-              />
+            <div className="min-w-0">
+              <label className="text-xs font-bold text-slate-400 mb-1 block truncate">Current Degree / Academic Level</label>
+              <div className="grid grid-cols-3 gap-1.5" role="group" aria-label="Current Degree / Academic Level">
+                {CURRENT_DEGREE_LEVEL_OPTIONS.map((degOption) => {
+                  const activeDegree = matchCurrentDegreeOption(vaultData.currentDegreeLevel);
+                  const isSelected = activeDegree === degOption || String(vaultData.currentDegreeLevel || '').trim().toLowerCase() === degOption.toLowerCase();
+                  return (
+                    <button
+                      key={degOption}
+                      type="button"
+                      onClick={() => handleVaultChange('currentDegreeLevel', degOption)}
+                      className={`py-2.5 px-2 rounded-lg text-sm font-bold border transition-colors ${
+                        isSelected
+                          ? 'bg-indigo-600 border-indigo-500 text-white'
+                          : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-slate-200 hover:border-slate-700'
+                      }`}
+                    >
+                      {degOption}
+                    </button>
+                  );
+                })}
+              </div>
             </div>
 
             <div>
@@ -2308,7 +2386,7 @@ ${signOffName}${vaultQualification || vaultInstitution ? `\n${[vaultQualificatio
                     }}
                     className="flex-1 bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-xs text-slate-200 focus:outline-none focus:border-indigo-500 cursor-pointer"
                   >
-                    <option value="">+ Add country from dropdown (US, UK, Germany, Europe...)</option>
+                    <option value="">+ Add country from dropdown (US, Germany, Europe, UK...)</option>
                     {DESTINATION_GROUPS.map((group) => (
                       <optgroup key={group.label} label={group.label}>
                         {group.options.map((opt) => (
@@ -2319,7 +2397,7 @@ ${signOffName}${vaultQualification || vaultInstitution ? `\n${[vaultQualificatio
                   </select>
 
                   <div className="flex flex-wrap gap-1.5">
-                    {['United States', 'United Kingdom', 'Germany', 'Other European Countries'].map((quickCountry) => {
+                    {['United States', 'Germany', 'Other European Countries', 'United Kingdom'].map((quickCountry) => {
                       const active = parseMultiValueList(vaultData.preferredDestinations, { canonicalize: true })
                         .some((c) => c.toLowerCase() === quickCountry.toLowerCase());
                       return (
@@ -2571,6 +2649,8 @@ ${signOffName}${vaultQualification || vaultInstitution ? `\n${[vaultQualificatio
               onAskCounselor={askScholarshipCounselor}
               onOpenManualModal={() => setCrmModal('addScholarship')}
               onSaveScholarship={handleSaveDiscoveredScholarship}
+              targetUniversities={targetUniversities}
+              onAddProgramToCrm={handleAddProgramToCrm}
               onToggleFavorite={handleToggleScholarshipFavorite}
               onUpdateScholarshipField={handleUpdateScholarshipField}
               onDeleteScholarship={handleDeleteScholarship}

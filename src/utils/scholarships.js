@@ -22,6 +22,14 @@ export const DEGREE_LEVEL_OPTIONS = [
   'PhD',
 ];
 
+export const CURRENT_DEGREE_LEVEL_OPTIONS = [
+  'B.Sc',
+  'M.Tech',
+  'M.Sc',
+];
+
+export const DEFAULT_PREFERRED_DESTINATIONS = 'United States, Germany, Other European Countries';
+
 export const FUNDING_TYPE_OPTIONS = [
   'Fully Funded',
   'Tuition Waiver + Stipend',
@@ -70,7 +78,7 @@ export const SCHOLARSHIP_COUNSELOR_PROMPTS = [
 export const DESTINATION_GROUPS = [
   {
     label: 'Priority Destinations',
-    options: ['United States', 'United Kingdom', 'Germany', 'Other European Countries'],
+    options: ['United States', 'Germany', 'Other European Countries', 'United Kingdom'],
   },
   {
     label: 'European Countries',

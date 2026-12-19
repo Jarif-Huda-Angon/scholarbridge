@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle, Bookmark, Calendar, CheckCircle, Copy, Download, ExternalLink,
-  Globe, LayoutGrid, Loader2, RefreshCw, Search, ShieldCheck, Sparkles,
+  Globe, LayoutGrid, Loader2, Plus, RefreshCw, Search, ShieldCheck, Sparkles,
   Table2, XCircle, Check
 } from 'lucide-react';
 import {
@@ -18,7 +18,9 @@ export default function MatchedProgramsExplorer({
   scopeUmbrellaName = '',
   vaultProfile = {},
   savedScholarships = [],
+  targetUniversities = [],
   onSaveProgram,
+  onAddProgramToCrm,
   onRunDeepResearch,
   deepResearchState = null,
   isRunningDeepResearch = false,
@@ -42,6 +44,7 @@ export default function MatchedProgramsExplorer({
   const [dataSource, setDataSource] = useState('catalog'); // 'catalog' | 'ai'
   const [customPrompt, setCustomPrompt] = useState('');
   const [copiedNotice, setCopiedNotice] = useState(false);
+  const [crmNotice, setCrmNotice] = useState('');
 
   const isLockedToUmbrella = scopeUmbrellaKey && scopeUmbrellaKey !== 'all';
   const activeUmbrella = isLockedToUmbrella ? scopeUmbrellaKey : selectedUmbrella;
@@ -126,6 +129,35 @@ export default function MatchedProgramsExplorer({
       null
     );
   }, [savedLookup]);
+
+  const crmLookup = useMemo(() => {
+    const set = new Set();
+    for (const u of targetUniversities || []) {
+      const name = String(u?.name || '').trim().toLowerCase();
+      if (name) set.add(name);
+      if (u?.officialUrl) set.add(String(u.officialUrl).trim().toLowerCase());
+    }
+    return set;
+  }, [targetUniversities]);
+
+  const isInCrm = useCallback((prog) => {
+    const title = prog.acronym && !String(prog.programName || '').includes(prog.acronym)
+      ? `${prog.acronym} — ${prog.programName}`
+      : prog.programName;
+    return (
+      crmLookup.has(String(title || '').trim().toLowerCase()) ||
+      crmLookup.has(String(prog.programName || '').trim().toLowerCase()) ||
+      Boolean(prog.officialUrl && crmLookup.has(String(prog.officialUrl).trim().toLowerCase()))
+    );
+  }, [crmLookup]);
+
+  const handleAddToCrmClick = (prog) => {
+    if (!onAddProgramToCrm) return;
+    onAddProgramToCrm(prog);
+    const label = prog.acronym || prog.programName || 'Program';
+    setCrmNotice(`${label} added to CRM & Scholarship Tracker`);
+    setTimeout(() => setCrmNotice(''), 3500);
+  };
 
   const hasMatchingAiResults = Boolean(
     deepResearchState &&
@@ -547,6 +579,13 @@ export default function MatchedProgramsExplorer({
             </span>
           </div>
 
+          {crmNotice && (
+            <div className="bg-emerald-500/15 border border-emerald-500/40 text-emerald-200 rounded-lg px-3.5 py-2 text-xs font-semibold flex items-center gap-2">
+              <CheckCircle size={14} className="text-emerald-400 shrink-0" />
+              <span>{crmNotice}</span>
+            </div>
+          )}
+
           {filteredPrograms.length === 0 ? (
             <div className="bg-slate-900 border border-slate-800 rounded-xl p-8 text-center space-y-2">
               <p className="text-sm font-semibold text-slate-200">No programmes match these filters.</p>
@@ -568,6 +607,7 @@ export default function MatchedProgramsExplorer({
                 <table className="w-full text-left border-collapse text-xs">
                   <thead>
                     <tr className="bg-slate-950 border-b border-slate-800 text-slate-400">
+                      <th className="py-3 px-4 font-semibold whitespace-nowrap">Actions</th>
                       <th className="py-3 px-4 font-semibold whitespace-nowrap">Program & Country</th>
                       <th className="py-3 px-3 font-semibold whitespace-nowrap">Match</th>
                       <th className="py-3 px-3 font-semibold whitespace-nowrap">MOI Rule ({nationalityLabel})</th>
@@ -575,15 +615,74 @@ export default function MatchedProgramsExplorer({
                       <th className="py-3 px-3 font-semibold whitespace-nowrap">Funding Type</th>
                       <th className="py-3 px-3 font-semibold whitespace-nowrap">Selection Weighting</th>
                       <th className="py-3 px-4 font-semibold min-w-[230px]">Why Your Profile Fits</th>
-                      <th className="py-3 px-4 font-semibold text-right whitespace-nowrap">Actions</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-800">
                     {filteredPrograms.map((prog) => {
                       const saved = findSaved(prog);
+                      const inCrm = isInCrm(prog);
                       const officialHref = normalizeExternalUrl(prog.officialUrl);
                       return (
                         <tr key={prog.id} className="hover:bg-slate-800/40 align-top transition-colors">
+                          <td className="py-3.5 px-4 whitespace-nowrap">
+                            <div className="flex flex-col items-start gap-1.5">
+                              {onSaveProgram && (
+                                <button
+                                  type="button"
+                                  disabled={Boolean(saved)}
+                                  onClick={() => onSaveProgram(subProgramToScholarshipRecord(prog, 'Saved'), 'Saved')}
+                                  className={`w-full justify-center px-2.5 py-1.5 rounded-md text-[11px] font-semibold inline-flex items-center border transition-colors ${
+                                    saved
+                                      ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300 cursor-default'
+                                      : 'bg-slate-950 hover:bg-slate-800 border-slate-700 text-slate-200'
+                                  }`}
+                                >
+                                  {saved ? (
+                                    <>
+                                      <CheckCircle size={11} className="mr-1 shrink-0" /> Saved
+                                    </>
+                                  ) : (
+                                    <>
+                                      <Bookmark size={11} className="mr-1 text-emerald-400 shrink-0" /> Save Track
+                                    </>
+                                  )}
+                                </button>
+                              )}
+                              {onAddProgramToCrm && (
+                                <button
+                                  type="button"
+                                  disabled={inCrm}
+                                  onClick={() => handleAddToCrmClick(prog)}
+                                  className={`w-full justify-center px-2.5 py-1.5 rounded-md text-[11px] font-semibold inline-flex items-center border transition-colors ${
+                                    inCrm
+                                      ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300 cursor-default'
+                                      : 'bg-indigo-600/15 hover:bg-indigo-600/30 border-indigo-500/40 text-indigo-200'
+                                  }`}
+                                >
+                                  {inCrm ? (
+                                    <>
+                                      <CheckCircle size={11} className="mr-1 shrink-0" /> Added to CRM
+                                    </>
+                                  ) : (
+                                    <>
+                                      <Plus size={11} className="mr-1 shrink-0" /> Add Program to CRM
+                                    </>
+                                  )}
+                                </button>
+                              )}
+                              {officialHref && (
+                                <a
+                                  href={officialHref}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="w-full justify-center px-2.5 py-1.5 rounded-md text-[11px] font-bold bg-indigo-600 hover:bg-indigo-500 text-white inline-flex items-center"
+                                >
+                                  Official Site <ExternalLink size={11} className="ml-1 shrink-0" />
+                                </a>
+                              )}
+                            </div>
+                          </td>
+
                           <td className="py-3.5 px-4 min-w-[220px]">
                             <div className="space-y-1">
                               <p className="font-bold text-slate-100 leading-snug">
@@ -633,43 +732,6 @@ export default function MatchedProgramsExplorer({
                           <td className="py-3.5 px-4 min-w-[230px]">
                             <p className="text-slate-200 leading-relaxed">{prog.competitiveReason}</p>
                           </td>
-
-                          <td className="py-3.5 px-4 text-right whitespace-nowrap">
-                            <div className="flex flex-col items-end gap-1.5">
-                              {officialHref && (
-                                <a
-                                  href={officialHref}
-                                  target="_blank"
-                                  rel="noopener noreferrer"
-                                  className="px-2.5 py-1.5 rounded-md text-[11px] font-bold bg-indigo-600 hover:bg-indigo-500 text-white inline-flex items-center"
-                                >
-                                  Official Site <ExternalLink size={11} className="ml-1" />
-                                </a>
-                              )}
-                              {onSaveProgram && (
-                                <button
-                                  type="button"
-                                  disabled={Boolean(saved)}
-                                  onClick={() => onSaveProgram(subProgramToScholarshipRecord(prog, 'Saved'), 'Saved')}
-                                  className={`px-2.5 py-1.5 rounded-md text-[11px] font-semibold inline-flex items-center border transition-colors ${
-                                    saved
-                                      ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300 cursor-default'
-                                      : 'bg-slate-950 hover:bg-slate-800 border-slate-700 text-slate-200'
-                                  }`}
-                                >
-                                  {saved ? (
-                                    <>
-                                      <CheckCircle size={11} className="mr-1" /> Saved
-                                    </>
-                                  ) : (
-                                    <>
-                                      <Bookmark size={11} className="mr-1 text-emerald-400" /> Save Track
-                                    </>
-                                  )}
-                                </button>
-                              )}
-                            </div>
-                          </td>
                         </tr>
                       );
                     })}
@@ -718,8 +780,8 @@ export default function MatchedProgramsExplorer({
                       <p><strong className="text-indigo-300">Profile Fit:</strong> {prog.competitiveReason}</p>
                     </div>
 
-                    <div className="mt-auto pt-3 border-t border-slate-800 flex items-center justify-between gap-2">
-                      <div className="flex items-center gap-2">
+                    <div className="mt-auto pt-3 border-t border-slate-800 flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
                         {onSaveProgram && (
                           <button
                             type="button"
@@ -733,6 +795,21 @@ export default function MatchedProgramsExplorer({
                           >
                             {saved ? <CheckCircle size={12} className="mr-1" /> : <Bookmark size={12} className="mr-1 text-emerald-400" />}
                             {saved ? 'Saved in Tracker' : 'Save Track'}
+                          </button>
+                        )}
+                        {onAddProgramToCrm && (
+                          <button
+                            type="button"
+                            disabled={isInCrm(prog)}
+                            onClick={() => handleAddToCrmClick(prog)}
+                            className={`px-3 py-1.5 rounded-lg text-xs font-bold inline-flex items-center border transition-colors ${
+                              isInCrm(prog)
+                                ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                                : 'bg-indigo-600/15 hover:bg-indigo-600/30 border-indigo-500/40 text-indigo-200'
+                            }`}
+                          >
+                            {isInCrm(prog) ? <CheckCircle size={12} className="mr-1" /> : <Plus size={12} className="mr-1" />}
+                            {isInCrm(prog) ? 'Added to CRM' : 'Add Program to CRM'}
                           </button>
                         )}
                       </div>
