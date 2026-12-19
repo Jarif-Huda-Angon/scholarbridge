@@ -43,6 +43,7 @@ export default function ScholarshipWorkspace({
   programResearchState = null,
   isRunningProgramResearch = false,
   onRunProgramDeepResearch,
+  onSendAppChatMessage,
   initialSubTab = 'discovery',
 }) {
   const [nowMs] = useState(() => Date.now());
@@ -314,6 +315,34 @@ export default function ScholarshipWorkspace({
         isRunningDeepResearch={isRunningProgramResearch}
         onRunDeepResearch={onRunProgramDeepResearch}
         onGoToVault={onGoToVault}
+        onSendAppChatMessage={onSendAppChatMessage}
+        onAddTasksToChecklist={(sch, newTasks) => {
+          let target = sch;
+          if (!activeScholarship.saved) {
+            target = onSaveScholarship(sch, 'Planning to Apply') || sch;
+            if (target?.id) {
+              setActiveDetailsId(target.id);
+              setActiveDetailsSource('saved');
+            }
+          }
+          const existing = Array.isArray(target?.checklistItems) ? target.checklistItems : [];
+          const existingLabels = new Set(existing.map((i) => String(i?.label || '').trim().toLowerCase()));
+          const ts = Date.now();
+          const additions = (Array.isArray(newTasks) ? newTasks : [])
+            .filter((t) => t?.title && !existingLabels.has(String(t.title).trim().toLowerCase()))
+            .map((t, idx) => ({
+              id: `chat_task_${ts}_${idx}`,
+              label: String(t.title).trim(),
+              notes: String(t.detail || '').trim(),
+              dueDate: String(t.dueDate || '').trim(),
+              required: false,
+              completed: false,
+              source: 'app_chat',
+            }));
+          if (additions.length > 0 && target?.id) {
+            onUpdateScholarshipField(target.id, 'checklistItems', [...existing, ...additions]);
+          }
+        }}
         onBack={() => {
           setActiveDetailsId(null);
           setActiveDetailsSection('overview');

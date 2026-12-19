@@ -2,7 +2,7 @@ import React, { useState } from 'react';
 import {
   ArrowLeft, Award, Bookmark, Calendar, CheckCircle, AlertTriangle, XCircle,
   ExternalLink, Eye, EyeOff, Globe, Heart, Link as LinkIcon, Loader2,
-  ShieldCheck, Sparkles, Trash2, BookOpen, FileText, Clock
+  ShieldCheck, Sparkles, Trash2, BookOpen, FileText, Clock, MessageSquare
 } from 'lucide-react';
 import {
   SCHOLARSHIP_STATUSES,
@@ -12,6 +12,7 @@ import {
   normalizeScholarshipStatus,
 } from '../utils/scholarships';
 import MatchedProgramsExplorer from './MatchedProgramsExplorer';
+import ScholarshipAppChatbot from './ScholarshipAppChatbot';
 
 const VerificationBadge = ({ verified }) =>
   verified ? (
@@ -42,12 +43,18 @@ export default function ScholarshipDetailsPage({
   isRunningDeepResearch = false,
   onRunDeepResearch,
   onGoToVault,
+  onSendAppChatMessage,
+  onAddTasksToChecklist,
 }) {
   const [showPassword, setShowPassword] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const umbrellaMeta = getUmbrellaProgramMeta(scholarship);
   const [activeSection, setActiveSection] = useState(
-    initialSection === 'programs' && umbrellaMeta ? 'programs' : 'overview'
+    initialSection === 'programs' && umbrellaMeta
+      ? 'programs'
+      : initialSection === 'chat'
+        ? 'chat'
+        : 'overview'
   );
 
   if (!scholarship) return null;
@@ -163,6 +170,18 @@ export default function ScholarshipDetailsPage({
             </button>
           )}
 
+          <button
+            type="button"
+            onClick={() => setActiveSection('chat')}
+            className={`px-3.5 py-2.5 rounded-lg text-xs font-bold border inline-flex items-center transition-colors whitespace-nowrap ${
+              activeSection === 'chat'
+                ? 'bg-indigo-600/25 border-indigo-500/50 text-indigo-200'
+                : 'bg-slate-900 border-slate-700 text-slate-200 hover:bg-slate-800 hover:text-white'
+            }`}
+          >
+            <MessageSquare size={14} className="mr-1.5 text-indigo-400" /> Guide Chat
+          </button>
+
           {officialHref && (
             <a
               href={officialHref}
@@ -176,21 +195,21 @@ export default function ScholarshipDetailsPage({
         </div>
       </div>
 
-      {/* Umbrella Nested Sub-Programs Tab Switcher (e.g., Erasmus Mundus Joint Masters -> 24 EMJM Tracks) */}
-      {umbrellaMeta && (
-        <div className="flex flex-wrap items-center justify-between gap-3 bg-slate-900 border border-slate-800 rounded-xl p-2">
-          <div className="flex flex-wrap items-center gap-1.5">
-            <button
-              type="button"
-              onClick={() => setActiveSection('overview')}
-              className={`px-4 py-2 rounded-lg text-xs font-bold transition-colors whitespace-nowrap ${
-                activeSection === 'overview'
-                  ? 'bg-indigo-600 text-white shadow-sm'
-                  : 'text-slate-400 hover:text-slate-100 hover:bg-slate-800'
-              }`}
-            >
-              Overview & 11-Criteria Audit
-            </button>
+      {/* Section Switcher (Overview | Umbrella Sub-Programs | Application Guide Chat) */}
+      <div className="flex flex-wrap items-center justify-between gap-3 bg-slate-900 border border-slate-800 rounded-xl p-2">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => setActiveSection('overview')}
+            className={`px-4 py-2 rounded-lg text-xs font-bold transition-colors whitespace-nowrap ${
+              activeSection === 'overview'
+                ? 'bg-indigo-600 text-white shadow-sm'
+                : 'text-slate-400 hover:text-slate-100 hover:bg-slate-800'
+            }`}
+          >
+            Overview & 11-Criteria Audit
+          </button>
+          {umbrellaMeta && (
             <button
               type="button"
               onClick={() => setActiveSection('programs')}
@@ -203,14 +222,39 @@ export default function ScholarshipDetailsPage({
               <Globe size={13} />
               All {umbrellaMeta.shortLabel} ({umbrellaMeta.count})
             </button>
-          </div>
-          <span className="text-[11px] text-slate-400 px-2 hidden sm:inline">
-            Compare MOI rules, deadlines & selection weighting per track
-          </span>
+          )}
+          <button
+            type="button"
+            onClick={() => setActiveSection('chat')}
+            className={`px-4 py-2 rounded-lg text-xs font-bold transition-colors whitespace-nowrap inline-flex items-center gap-1.5 ${
+              activeSection === 'chat'
+                ? 'bg-indigo-600 text-white shadow-sm'
+                : 'text-slate-300 hover:text-white hover:bg-slate-800'
+            }`}
+          >
+            <MessageSquare size={13} />
+            Application Guide Chat
+          </button>
         </div>
-      )}
+        <span className="text-[11px] text-slate-400 px-2 hidden lg:inline">
+          {activeSection === 'chat'
+            ? 'Upload PDFs or screenshots for step-by-step application help'
+            : umbrellaMeta
+              ? 'Compare MOI rules, deadlines & selection weighting per track'
+              : 'Chat with your guide to prepare documents & portal forms'}
+        </span>
+      </div>
 
-      {activeSection === 'programs' && umbrellaMeta ? (
+      {activeSection === 'chat' ? (
+        <ScholarshipAppChatbot
+          key={scholarship.id || scholarship.name}
+          scholarship={scholarship}
+          vaultProfile={vaultProfile}
+          onSendMessage={onSendAppChatMessage}
+          onGoToVault={onGoToVault}
+          onAddTasksToChecklist={onAddTasksToChecklist}
+        />
+      ) : activeSection === 'programs' && umbrellaMeta ? (
         <MatchedProgramsExplorer
           scopeUmbrellaKey={umbrellaMeta.key}
           scopeUmbrellaName={scholarship.name}
@@ -580,9 +624,20 @@ export default function ScholarshipDetailsPage({
                         className="mt-0.5 accent-indigo-500"
                       />
                       <div className="text-xs flex-1">
-                        <p className={`font-semibold ${item.completed ? 'line-through text-slate-500' : 'text-slate-200'}`}>
-                          {item.label} {item.required && <span className="text-indigo-400 font-normal">· Required</span>}
-                        </p>
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <p className={`font-semibold ${item.completed ? 'line-through text-slate-500' : 'text-slate-200'}`}>
+                            {item.label} {item.required && <span className="text-indigo-400 font-normal">· Required</span>}
+                          </p>
+                          {item.dueDate && (
+                            <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[10px] font-bold tabular-nums shrink-0 ${
+                              item.completed
+                                ? 'bg-slate-900 border-slate-700 text-slate-500'
+                                : 'bg-amber-500/10 border-amber-500/30 text-amber-300'
+                            }`}>
+                              <Calendar size={10} /> Due {item.dueDate}
+                            </span>
+                          )}
+                        </div>
                         {item.notes && <p className="text-slate-400 mt-0.5">{item.notes}</p>}
                       </div>
                     </label>

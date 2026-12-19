@@ -23,7 +23,7 @@ const isProd = process.env.NODE_ENV === 'production';
 
 async function startServer() {
   const app = express();
-  app.use(express.json({ limit: '2mb' }));
+  app.use(express.json({ limit: '20mb' }));
 
   // API routes
   app.all('/api/generate', (req, res) => generateHandler(req, res));

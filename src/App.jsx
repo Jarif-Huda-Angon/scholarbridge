@@ -67,6 +67,49 @@ const loadMomentumState = () => {
   }
 };
 
+const EMAIL_PURPOSE_OPTIONS = [
+  {
+    id: 'research_collab_funding',
+    label: 'Research + Collab + Funding (Recommended)',
+    shortLabel: 'Collab & Funding',
+    description: 'Start with their research, suggest collaboration, and eagerly ask about any funding/GRA/grant',
+    instruction:
+      'First engage thoughtfully with their research paper, then propose a genuine research collaboration connecting your background, and clearly ask whether they have any upcoming funded positions (GRA/RA/fellowship/lab grant) — politely expressing that you would be eager and grateful to apply and join their group if funding is available.',
+  },
+  {
+    id: 'funding_grants',
+    label: 'Ask for Specific Funding / Grants',
+    shortLabel: 'Funding / Grants',
+    description: 'Ask directly about GRA, TA, lab grants, fellowships, or funded seats',
+    instruction:
+      'Lead with genuine engagement in their research, connect your Document Vault strengths, and politely ask about specific funding opportunities in their lab such as a Graduate Research Assistantship (GRA), Teaching Assistantship (TA), lab grant, or funded fellowship — making clear you are eager to apply if funded support is available.',
+  },
+  {
+    id: 'program_supervisor',
+    label: 'Ask for Specific Program Supervisor',
+    shortLabel: 'Program Supervisor',
+    description: 'Request supervision for your target MSc/PhD or scholarship program',
+    instruction:
+      'Lead with their research work, connect your relevant background from the Document Vault, and respectfully ask if they are accepting graduate students as a supervisor/advisor for the specified target degree or scholarship program — noting you would gladly apply with their supervision and welcome any available funding guidance.',
+  },
+  {
+    id: 'research_collab',
+    label: 'Ask for Research Collaboration',
+    shortLabel: 'Collaboration',
+    description: 'Focus on joint research, datasets, or co-authored papers',
+    instruction:
+      'Lead with a specific technical/research insight from their paper, connect it to your ongoing research and publications/projects from the Document Vault, and propose a concrete way to collaborate on ongoing research or a future paper — while remaining politely open if they also have related lab openings.',
+  },
+  {
+    id: 'any_opportunity',
+    label: 'Ask for Any Opportunity',
+    shortLabel: 'Any Opportunity',
+    description: 'Open inquiry for any funded role, supervision, internship, or lab opening',
+    instruction:
+      'Lead with genuine appreciation and a specific observation from their research, connect your academic profile from the Document Vault, and politely ask if they have any suitable opportunity in their group — whether funded graduate admission, research assistantship, collaboration, or visiting research — stating you are eagerly open to contributing.',
+  },
+];
+
 const getStoredLocalUser = () => {
   try {
     const raw = localStorage.getItem(LOCAL_SESSION_KEY);
@@ -479,6 +522,9 @@ export default function App() {
     return getLocalWorkspace(localUser?.uid)?.drafts || {};
   });
   const [isDraftingEmail, setIsDraftingEmail] = useState(false);
+  const [draftPurpose, setDraftPurpose] = useState('research_collab_funding');
+  const [draftTargetDetail, setDraftTargetDetail] = useState('');
+  const [showDraftGoalMenu, setShowDraftGoalMenu] = useState(false);
   const [copyNotice, setCopyNotice] = useState('');
   const [syncState, setSyncState] = useState('saved');
   const [lastSyncedAt, setLastSyncedAt] = useState(() => {
@@ -820,16 +866,22 @@ export default function App() {
 
   const handleUpdateScholarshipField = (schId, field, value) => {
     const targetSch = scholarships.find((s) => s.id === schId);
-    const isProgressMilestone =
+    const isStatusMilestone =
       field === 'status' &&
       targetSch &&
       normalizeScholarshipStatus(targetSch.status) !== normalizeScholarshipStatus(value) &&
       ['Planning to Apply', 'Preparing Documents', 'Application Submitted'].includes(normalizeScholarshipStatus(value));
+    const isChecklistCompletion =
+      field === 'checklistItems' &&
+      targetSch &&
+      Array.isArray(value) &&
+      value.filter((item) => item?.completed).length >
+        (Array.isArray(targetSch.checklistItems) ? targetSch.checklistItems.filter((item) => item?.completed).length : 0);
 
     setScholarships((prev) =>
       prev.map((s) => (s.id === schId ? normalizeScholarshipRecord({ ...s, [field]: value }) : s))
     );
-    if (isProgressMilestone) recordMomentumAction();
+    if (isStatusMilestone || isChecklistCompletion) recordMomentumAction();
   };
 
   const handleToggleScholarshipFavorite = (schId) => {
@@ -1077,8 +1129,8 @@ export default function App() {
     fundingPreference: vaultData.fundingPreference || '',
     ongoingResearch: vaultData.ongoingResearch || '',
     cvSummary: (vaultData.cvText || '').trim().slice(0, 3500),
-    sopSummary: (vaultData.sopText || '').trim().slice(0, 800),
-    proposalSummary: (vaultData.proposalText || '').trim().slice(0, 800),
+    sopSummary: (vaultData.sopText || '').trim().slice(0, 1200),
+    proposalSummary: (vaultData.proposalText || '').trim().slice(0, 1200),
     hasSop: Boolean(vaultData.sopText?.trim()),
     hasProposal: Boolean(vaultData.proposalText?.trim()),
   });
@@ -1148,6 +1200,41 @@ export default function App() {
     } finally {
       setIsRunningProgramResearch(false);
     }
+  };
+
+  const handleSendScholarshipAppChat = async ({
+    scholarship,
+    question = '',
+    history = [],
+    attachments = [],
+  }) => {
+    const user = isFirebaseConfigured ? auth?.currentUser : getStoredLocalUser();
+    if (!user) {
+      throw new Error('Authentication required. Please sign in again.');
+    }
+
+    const response = await fetch('/api/generate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        action: 'scholarship_app_chat',
+        uid: user.uid,
+        scholarship,
+        question,
+        history,
+        attachments,
+        profile: buildVaultProfilePayload(),
+      }),
+    });
+
+    const data = await response.json().catch(() => ({}));
+    if (response.status === 403 && data.error === 'LIMIT_REACHED') {
+      throw new Error('Weekly free AI limit reached. Upgrade to Pro for unlimited application chat messages.');
+    }
+    if (!response.ok) {
+      throw new Error(data.message || data.error || 'Could not reach the Application Guide.');
+    }
+    return data;
   };
 
   const runScholarshipDiscovery = async ({ query = '', filters = {}, forceRefresh = false } = {}) => {
@@ -1298,20 +1385,66 @@ export default function App() {
     }
   };
 
-  const handleGenerateDraft = async (profId) => {
+  const handleGenerateDraft = async (profId, overridePurpose = null) => {
     const prof = professors.find(p => p.id === profId);
     if (!prof) return;
     setIsDraftingEmail(true);
-    const systemPrompt = "You are an elite academic outreach AI. Keep it under 150 words. Use no brackets or placeholders. Write the final email ready to send.";
+    setShowDraftGoalMenu(false);
 
-    let prompt = `Write a cold email to Professor ${prof.name} at ${prof.university}. Mention their recent paper: '${prof.latestPaper}'. My core focus is: ${vaultData.ongoingResearch} & ${(prof.researchTags || []).join(', ')}. Use context from my CV if relevant: ${vaultData.cvText.substring(0, 300)}. `;
-
-    if (prof.country === 'Japan') prompt += " Mention my interest in the MEXT University Recommendation pathway.";
-    else if (prof.country === 'China') prompt += " Mention I am applying for the CSC Type B Scholarship.";
-    else if (prof.country === 'US') prompt += " Mention my interest in securing a Graduate Research Assistantship (GRA).";
+    const activePurposeId = overridePurpose || draftPurpose || 'research_collab_funding';
+    const purposeObj = EMAIL_PURPOSE_OPTIONS.find((opt) => opt.id === activePurposeId) || EMAIL_PURPOSE_OPTIONS[0];
+    const customDetail = (draftTargetDetail || '').trim();
 
     const signOffName = (vaultData.fullName || '').trim() || currentUser?.displayName || (currentUser?.email ? currentUser.email.split('@')[0] : 'Applicant');
-    prompt += ` Conclude by asking for a brief 10-minute virtual chat next week. Sign off as '${signOffName}'.`;
+    const vaultInstitution = (vaultData.currentInstitution || '').trim();
+    const vaultQualification = (vaultData.highestQualification || vaultData.currentDegreeLevel || '').trim();
+    const englishLine = vaultData.englishTestType
+      ? `${vaultData.englishTestType}${vaultData.englishScore ? ` (${vaultData.englishScore})` : ''}`
+      : 'Not specified';
+
+    let countryFundingHint = 'Ask politely about available graduate funding, lab grants, assistantships, or scholarships.';
+    if (prof.country === 'Japan') countryFundingHint = 'If appropriate for funding/supervision, naturally mention interest in the MEXT University Recommendation pathway or funded lab assistantships.';
+    else if (prof.country === 'China') countryFundingHint = 'If appropriate for funding/supervision, naturally mention interest in the CSC Type B Scholarship or funded graduate positions.';
+    else if (prof.country === 'US') countryFundingHint = 'If appropriate for funding/supervision, naturally mention interest in a Graduate Research Assistantship (GRA), TA, or funded MSc/Direct PhD opening.';
+    else if (prof.country === 'Germany') countryFundingHint = 'If appropriate for funding/supervision, naturally mention interest in DAAD scholarships, HiWi/RA positions, or funded doctoral/master research.';
+    else if (prof.country === 'UK') countryFundingHint = 'If appropriate for funding/supervision, naturally mention interest in departmental studentships, Commonwealth/Chevening pathways, or funded research positions.';
+
+    const systemPrompt = [
+      'You are writing a high-conversion, authentic academic outreach email AS a thoughtful university student/researcher who has personally read the professor’s recent research.',
+      'STRICT RULES:',
+      '1. Start with a crisp "Subject:" line tailored to their specific paper/topic and the student’s outreach goal.',
+      '2. OPENING HOOK: Your very first body sentence MUST reference the professor’s specific research paper or focus area thoughtfully — proving you genuinely went through their work. NEVER start with "My name is...", "I hope this email finds you well", or generic flattery.',
+      '3. BRIDGE TO STUDENT VAULT: Immediately tie their research insight to concrete, real details from the student’s Document Vault (degree, university, research, projects, publications, CV). NEVER invent facts, metrics, or papers not present in the Vault.',
+      '4. CLEAR PURPOSE & FUNDING: Follow the exact outreach goal requested — sound warm, respectful, ambitious, and unmistakably written by a real university student. Avoid robotic buzzwords.',
+      '5. Keep total length concise (160–210 words), well-paragraphed, natural, and ready to send with ZERO placeholders or square brackets.',
+    ].join('\n');
+
+    const prompt = `Write a personalized outreach email from a university student to Professor ${prof.name}${prof.department ? ` (${prof.department})` : ''} at ${prof.university}${prof.country ? `, ${prof.country}` : ''}.
+
+=== PROFESSOR'S RESEARCH TO HOOK FIRST ===
+- Recent Paper / Focus: ${prof.latestPaper || 'No specific paper recorded — reference their research tags carefully'}
+- Research Tags: ${(prof.researchTags || []).join(', ') || 'Not specified'}
+
+=== SELECTED OUTREACH GOAL: ${purposeObj.label} ===
+- Core Goal Instruction: ${purposeObj.instruction}
+${customDetail ? `- Specific Program / Grant / Scholarship to Mention: ${customDetail}` : ''}
+- Regional Funding Context: ${countryFundingHint}
+
+=== STUDENT DOCUMENT VAULT (WEAVE ONLY REAL FACTS) ===
+- Name: ${signOffName}
+- Highest Qualification: ${vaultQualification || 'University graduate / student'} ${vaultInstitution ? `from ${vaultInstitution}` : ''}
+- Discipline: ${vaultData.academicDiscipline || 'Not specified'}
+- CGPA: ${vaultData.cgpa || 'Not specified'} | Graduation Year: ${vaultData.graduationYear || 'Not specified'}
+- Target Degree: ${vaultData.targetDegree || 'Graduate program'} | Funding Goal: ${vaultData.fundingPreference || 'Fully funded / funded opportunity'}
+- English Proficiency: ${englishLine}
+- Research Interests / Ongoing Work: ${vaultData.ongoingResearch || 'Not specified'}
+- CV Highlights: ${(vaultData.cvText || '').trim().slice(0, 2200) || 'Not provided'}
+${vaultData.sopText?.trim() ? `- SOP Context: ${vaultData.sopText.trim().slice(0, 600)}` : ''}
+${vaultData.proposalText?.trim() ? `- Research Proposal Context: ${vaultData.proposalText.trim().slice(0, 600)}` : ''}
+
+=== CLOSING ===
+Conclude warmly by noting the CV is attached (mention SOP/proposal briefly only if present in Vault), inviting a brief 10–15 minute chat or email response at their convenience, and signing off cleanly as:
+${signOffName}${vaultQualification || vaultInstitution ? `\n${[vaultQualification, vaultInstitution].filter(Boolean).join(' · ')}` : ''}`;
 
     const draftText = await fetchFromGemini(prompt, systemPrompt);
     setDrafts(prev => ({ ...prev, [profId]: draftText }));
@@ -1364,6 +1497,7 @@ export default function App() {
       onOpenOutreach={() => setActiveTab('outreach')}
       onOpenUniversities={() => setActiveTab('universities')}
       onOpenVault={() => setActiveTab('vault')}
+      onUpdateScholarshipField={handleUpdateScholarshipField}
       onSelectProf={(prof) => {
         setActiveTab('outreach');
         setSelectedProf(prof);
@@ -2201,10 +2335,15 @@ export default function App() {
 
       {/* Mobile Header */}
       <div className="md:hidden h-16 bg-slate-950 border-b border-slate-800 flex items-center justify-between px-4 fixed top-0 w-full z-40">
-        <div className="flex items-center space-x-2.5">
+        <button
+          type="button"
+          onClick={() => { setActiveTab('dashboard'); setIsMobileMenuOpen(false); }}
+          aria-label="Go to Dashboard"
+          className="flex items-center space-x-2.5 text-left hover:opacity-90 transition-opacity cursor-pointer"
+        >
           <img src="/icon-192.png" alt="ScholarBridge logo" className="w-7 h-7 rounded-lg object-cover shrink-0" />
           <span className="text-lg font-bold text-white">ScholarBridge</span>
-        </div>
+        </button>
         <button onClick={() => setIsMobileMenuOpen(!isMobileMenuOpen)} aria-label="Toggle navigation menu" className="text-slate-400 hover:text-white p-1">{isMobileMenuOpen ? <X size={24} /> : <Menu size={24} />}</button>
       </div>
 
@@ -2218,10 +2357,15 @@ export default function App() {
 
       {/* Sidebar */}
       <aside className={`w-64 bg-slate-900 border-r border-slate-800 flex flex-col fixed h-full z-40 top-0 left-0 transform transition-transform duration-300 ${isMobileMenuOpen ? 'translate-x-0' : '-translate-x-full'} md:translate-x-0 md:z-10`}>
-        <div className="p-6 hidden md:flex items-center space-x-3">
+        <button
+          type="button"
+          onClick={() => { setActiveTab('dashboard'); setIsMobileMenuOpen(false); }}
+          aria-label="Go to Dashboard"
+          className="p-6 hidden md:flex items-center space-x-3 text-left hover:opacity-90 transition-opacity cursor-pointer w-full"
+        >
           <img src="/icon-192.png" alt="ScholarBridge logo" className="w-9 h-9 rounded-xl object-cover shrink-0 shadow-md" />
           <span className="text-xl font-bold text-white">ScholarBridge</span>
-        </div>
+        </button>
         <div className="flex-1 overflow-y-auto px-4 mt-20 md:mt-4 space-y-1">
           <p className="text-[10px] font-bold text-slate-500 uppercase tracking-wider mb-2 px-2">Command Center</p>
           <button onClick={() => { setActiveTab('dashboard'); setIsMobileMenuOpen(false); }} className={`w-full flex items-center space-x-3 px-3 py-2.5 rounded-lg transition-colors ${activeTab === 'dashboard' ? 'bg-indigo-600 text-white shadow-lg shadow-indigo-500/20' : 'text-slate-400 hover:bg-slate-800'}`}><LayoutDashboard size={18} /><span className="font-medium text-sm">Dashboard</span></button>
@@ -2283,6 +2427,7 @@ export default function App() {
               programResearchState={programResearchState}
               isRunningProgramResearch={isRunningProgramResearch}
               onRunProgramDeepResearch={runProgramDeepResearch}
+              onSendAppChatMessage={handleSendScholarshipAppChat}
             />
           )}
           {activeTab === 'universities' && renderTargetUniversities()}
@@ -2333,13 +2478,74 @@ export default function App() {
               <h3 className="text-xs font-bold text-slate-400 mb-2 uppercase flex items-center"><PenTool size={12} className="mr-1 text-indigo-400" /> Editable: Latest Publication</h3>
               <textarea value={selectedProf.latestPaper || ''} onChange={(e) => handleProfUpdate(selectedProf.id, 'latestPaper', e.target.value)} className="w-full bg-slate-950 border border-slate-700 rounded-lg p-3 text-sm text-indigo-300 font-medium focus:outline-none focus:border-indigo-500 resize-none h-20 transition-colors" />
             </div>
-            <div>
-              <button onClick={() => handleGenerateDraft(selectedProf.id)} disabled={isDraftingEmail} className="w-full mb-3 text-xs bg-indigo-600 hover:bg-indigo-500 text-white px-3 py-3 rounded-lg flex items-center justify-center font-bold transition-all shadow-lg disabled:opacity-50">
+            <div className="space-y-3">
+              <button onClick={() => handleGenerateDraft(selectedProf.id)} disabled={isDraftingEmail} className="w-full text-xs bg-indigo-600 hover:bg-indigo-500 text-white px-3 py-3 rounded-lg flex items-center justify-center font-bold transition-all shadow-lg disabled:opacity-50">
                 {isDraftingEmail ? <Loader2 size={14} className="animate-spin mr-2" /> : <Sparkles size={14} className="mr-2" />}
-                {isDraftingEmail ? "Analyzing Vault Context..." : "Generate Custom AI Draft"}
+                {isDraftingEmail ? "Reading Paper & Vault Context..." : "Generate Custom AI Draft"}
               </button>
+
+              {/* Email Goal Dropdown Suggestions Button */}
+              <div className="relative">
+                <button
+                  type="button"
+                  disabled={isDraftingEmail}
+                  onClick={() => setShowDraftGoalMenu((prev) => !prev)}
+                  className="w-full px-3 py-2.5 rounded-lg bg-slate-950 hover:bg-slate-800 border border-slate-700 text-xs font-semibold text-slate-200 flex items-center justify-between gap-2 transition-colors disabled:opacity-50"
+                >
+                  <span className="truncate flex items-center gap-2">
+                    <Mail size={13} className="text-indigo-400 shrink-0" />
+                    <span className="text-slate-400 font-normal">Email Goal:</span>
+                    <span className="text-slate-100 font-bold truncate">
+                      {(EMAIL_PURPOSE_OPTIONS.find((o) => o.id === draftPurpose) || EMAIL_PURPOSE_OPTIONS[0]).shortLabel}
+                    </span>
+                  </span>
+                  <ChevronRight size={14} className={`text-slate-400 shrink-0 transition-transform ${showDraftGoalMenu ? 'rotate-90' : ''}`} />
+                </button>
+
+                {showDraftGoalMenu && (
+                  <div className="absolute left-0 right-0 mt-1.5 z-20 bg-slate-950 border border-slate-700 rounded-xl shadow-2xl overflow-hidden divide-y divide-slate-800/80">
+                    {EMAIL_PURPOSE_OPTIONS.map((opt) => {
+                      const active = draftPurpose === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => {
+                            setDraftPurpose(opt.id);
+                            setShowDraftGoalMenu(false);
+                            handleGenerateDraft(selectedProf.id, opt.id);
+                          }}
+                          className={`w-full text-left px-3.5 py-2.5 transition-colors hover:bg-slate-800 ${
+                            active ? 'bg-indigo-600/15' : ''
+                          }`}
+                        >
+                          <p className={`text-xs font-bold flex items-center justify-between gap-2 ${active ? 'text-indigo-200' : 'text-slate-100'}`}>
+                            <span>{opt.label}</span>
+                            {active && <CheckCircle size={12} className="text-emerald-400 shrink-0" />}
+                          </p>
+                          <p className="text-[11px] text-slate-400 mt-0.5 leading-snug">{opt.description}</p>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              {/* Optional specific program / grant / scholarship input */}
+              <input
+                type="text"
+                value={draftTargetDetail}
+                onChange={(e) => setDraftTargetDetail(e.target.value)}
+                placeholder="Optional: specific grant, program or scholarship (e.g. Fall 2027 PhD CS, DAAD, MEXT, NSF)"
+                className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-[11px] text-slate-200 placeholder:text-slate-500 focus:border-indigo-500 outline-none"
+              />
+
+              <p className="text-[11px] text-slate-500 leading-snug">
+                Hooks with the professor’s research first, weaves your Document Vault naturally, and asks according to your selected goal.
+              </p>
+
               <div className="relative group">
-                <textarea className="w-full h-64 bg-slate-950 border border-slate-700 rounded-xl p-4 text-xs text-slate-300 focus:outline-none resize-none font-mono leading-relaxed" value={drafts[selectedProf.id] || ""} placeholder="Ready to draft email. Uses Document Vault context automatically and saves changes." onChange={(e) => setDrafts({ ...drafts, [selectedProf.id]: e.target.value })} />
+                <textarea className="w-full h-72 bg-slate-950 border border-slate-700 rounded-xl p-4 text-xs text-slate-300 focus:outline-none focus:border-indigo-500 resize-y font-mono leading-relaxed" value={drafts[selectedProf.id] || ""} placeholder="Ready to draft email. Starts with professor's research, connects your Document Vault, and saves automatically." onChange={(e) => setDrafts({ ...drafts, [selectedProf.id]: e.target.value })} />
                 {drafts[selectedProf.id] && (
                   <button onClick={() => handleCopy(drafts[selectedProf.id])} className="absolute bottom-3 right-3 bg-emerald-600 hover:bg-emerald-500 text-white px-3 py-1.5 rounded text-xs font-bold flex items-center transition-colors">
                     {copyNotice ? <CheckCircle size={14} className="mr-1" /> : <Copy size={14} className="mr-1" />} {copyNotice || "Copy"}

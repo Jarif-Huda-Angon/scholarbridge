@@ -2,7 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle, ArrowRight, Award, Bell, Building2, Calendar,
   CheckCircle, ChevronRight, Clock, Flame, GraduationCap, Loader2,
-  Mail, Minus, PieChart, Plus, Send, Sparkles, Target, TrendingUp, User
+  Mail, Minus, PieChart, Plus, Send, Sparkles, Target, TrendingUp, User, X, Square, CheckSquare
 } from 'lucide-react';
 import {
   getDeadlineReminderInfo,
@@ -50,8 +50,10 @@ export default function CommandDashboard({
   onOpenUniversities,
   onOpenVault,
   onSelectProf,
+  onUpdateScholarshipField,
 }) {
   const [goals, setGoals] = useState(loadSavedGoals);
+  const [showOngoingTasks, setShowOngoingTasks] = useState(false);
   const [catalogStats, setCatalogStats] = useState({
     loading: true,
     totalMatched: 0,
@@ -325,6 +327,57 @@ export default function CommandDashboard({
     onOpenScholarships,
   ]);
 
+  const incompleteChecklistTasks = useMemo(() => {
+    const items = [];
+    for (const sch of openScholarships) {
+      const checklist = Array.isArray(sch.checklistItems) ? sch.checklistItems : [];
+      for (const item of checklist) {
+        if (!item?.completed) {
+          items.push({
+            scholarshipId: sch.id,
+            scholarshipName: sch.name,
+            itemId: item.id,
+            label: item.label || item.title || 'Complete required document',
+            notes: item.notes || item.detail || '',
+            dueDate: item.dueDate || '',
+            checklist,
+          });
+        }
+      }
+    }
+    return items.sort((a, b) => {
+      const ta = a.dueDate ? Date.parse(`${a.dueDate}T12:00:00`) : Number.MAX_SAFE_INTEGER;
+      const tb = b.dueDate ? Date.parse(`${b.dueDate}T12:00:00`) : Number.MAX_SAFE_INTEGER;
+      return ta - tb;
+    });
+  }, [openScholarships]);
+
+  const formatTaskDueMeta = (dueDateStr) => {
+    if (!dueDateStr || !/^\d{4}-\d{2}-\d{2}$/.test(dueDateStr)) return null;
+    const dueMs = Date.parse(`${dueDateStr}T23:59:59`);
+    if (Number.isNaN(dueMs)) return null;
+    const days = Math.ceil((dueMs - nowTs) / (1000 * 60 * 60 * 24));
+    if (days < 0) return { label: `Overdue ${Math.abs(days)}d`, cls: 'bg-rose-500/15 border-rose-500/35 text-rose-300' };
+    if (days === 0) return { label: 'Due today', cls: 'bg-rose-500/15 border-rose-500/35 text-rose-300' };
+    if (days <= 3) return { label: `Due in ${days}d`, cls: 'bg-amber-500/15 border-amber-500/35 text-amber-300' };
+    return { label: `Due ${dueDateStr}`, cls: 'bg-indigo-500/15 border-indigo-500/30 text-indigo-300' };
+  };
+
+  const totalOngoingTasksCount =
+    incompleteChecklistTasks.length +
+    savedUnsubmitted.length +
+    followUpsList.length +
+    unemailedProfs.length +
+    (missingVaultCount + missingScholarshipCount > 0 ? 1 : 0);
+
+  const handleToggleChecklistTask = (task) => {
+    if (!onUpdateScholarshipField) return;
+    const next = task.checklist.map((item) =>
+      item.id === task.itemId ? { ...item, completed: !item.completed } : item
+    );
+    onUpdateScholarshipField(task.scholarshipId, 'checklistItems', next);
+  };
+
   const profsRemaining = Math.max(0, goals.profGoal - contacted);
   const scholsRemaining = Math.max(0, goals.scholarshipGoal - activeScholsTotal);
 
@@ -361,17 +414,22 @@ export default function CommandDashboard({
         </div>
 
         <div className="flex flex-wrap items-center gap-3">
-          <div className="bg-slate-900 border border-slate-800 rounded-xl px-4 py-2.5 flex items-center gap-2.5">
+          <button
+            type="button"
+            onClick={() => setShowOngoingTasks(true)}
+            className="text-left bg-slate-900 hover:bg-slate-800 border border-slate-800 hover:border-amber-500/50 rounded-xl px-4 py-2.5 flex items-center gap-2.5 transition-colors cursor-pointer group"
+          >
             <Flame size={18} className={momentumStats.streakDays > 0 ? 'text-amber-400 shrink-0' : 'text-slate-500 shrink-0'} />
             <div className="text-xs leading-tight">
               <p className="font-bold text-slate-100 tabular-nums">
                 {momentumStats.streakDays > 0 ? `${momentumStats.streakDays}-Day Action Streak` : 'Start Today’s Streak'}
               </p>
               <p className="text-slate-400 tabular-nums">
-                {momentumStats.actionsToday} action{momentumStats.actionsToday === 1 ? '' : 's'} logged today
+                {momentumStats.actionsToday} done today · {totalOngoingTasksCount} ongoing task{totalOngoingTasksCount === 1 ? '' : 's'}
               </p>
             </div>
-          </div>
+            <ChevronRight size={15} className="text-slate-500 group-hover:text-amber-300 transition-colors shrink-0 ml-1" />
+          </button>
 
           <button
             type="button"
@@ -819,6 +877,231 @@ export default function CommandDashboard({
           </div>
         </div>
       </div>
+
+      {/* Ongoing Application Tasks Modal (opened by clicking Action Streak widget) */}
+      {showOngoingTasks && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-xs flex items-center justify-center p-4"
+          onClick={() => setShowOngoingTasks(false)}
+        >
+          <div
+            className="w-full max-w-2xl max-h-[85vh] bg-slate-900 border border-slate-700 rounded-2xl shadow-2xl flex flex-col overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            {/* Modal Header */}
+            <div className="p-5 bg-slate-950 border-b border-slate-800 flex items-start justify-between gap-4">
+              <div className="flex items-start gap-3">
+                <div className="p-2.5 rounded-xl bg-amber-500/15 border border-amber-500/30 text-amber-400 shrink-0">
+                  <Flame size={20} />
+                </div>
+                <div>
+                  <h3 className="text-lg font-bold text-slate-100 tabular-nums">
+                    {momentumStats.streakDays > 0 ? `${momentumStats.streakDays}-Day Action Streak` : 'Ongoing Application Tasks'}
+                  </h3>
+                  <p className="text-xs text-slate-400 mt-0.5 tabular-nums">
+                    {momentumStats.actionsToday} action{momentumStats.actionsToday === 1 ? '' : 's'} logged today · {totalOngoingTasksCount} ongoing task{totalOngoingTasksCount === 1 ? '' : 's'} left across your applications
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowOngoingTasks(false)}
+                aria-label="Close ongoing tasks"
+                className="p-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-400 hover:text-white shrink-0"
+              >
+                <X size={16} />
+              </button>
+            </div>
+
+            {/* Modal Body */}
+            <div className="flex-1 overflow-y-auto p-5 space-y-5">
+              {totalOngoingTasksCount === 0 ? (
+                <div className="text-center py-8 space-y-2">
+                  <CheckCircle size={32} className="text-emerald-400 mx-auto" />
+                  <p className="text-sm font-bold text-slate-100">All caught up right now!</p>
+                  <p className="text-xs text-slate-400">
+                    Add more target scholarships or professor leads to keep building your streak.
+                  </p>
+                </div>
+              ) : (
+                <>
+                  {/* Missing Document Vault Items */}
+                  {missingVaultCount + missingScholarshipCount > 0 && (
+                    <div className="space-y-2">
+                      <h4 className="text-xs font-bold uppercase tracking-wider text-amber-300">
+                        Document Vault & Profile
+                      </h4>
+                      <button
+                        type="button"
+                        onClick={() => { setShowOngoingTasks(false); onOpenVault(); }}
+                        className="w-full text-left p-3.5 rounded-xl bg-amber-500/10 hover:bg-amber-500/15 border border-amber-500/30 flex items-center justify-between gap-3 transition-colors"
+                      >
+                        <div className="text-xs">
+                          <p className="font-bold text-amber-200">Complete remaining profile fields</p>
+                          <p className="text-slate-300 mt-0.5 tabular-nums">
+                            {missingVaultCount + missingScholarshipCount} item{missingVaultCount + missingScholarshipCount === 1 ? '' : 's'} missing — required for sharper matching and chat guidance
+                          </p>
+                        </div>
+                        <span className="text-xs font-bold text-amber-300 shrink-0 inline-flex items-center">
+                          Open Vault <ArrowRight size={13} className="ml-1" />
+                        </span>
+                      </button>
+                    </div>
+                  )}
+
+                  {/* Incomplete Scholarship Checklist Tasks */}
+                  {incompleteChecklistTasks.length > 0 && (
+                    <div className="space-y-2">
+                      <h4 className="text-xs font-bold uppercase tracking-wider text-indigo-300 tabular-nums">
+                        Pending Document Checklist ({incompleteChecklistTasks.length})
+                      </h4>
+                      <div className="space-y-1.5">
+                        {incompleteChecklistTasks.slice(0, 15).map((task) => {
+                          const dueMeta = formatTaskDueMeta(task.dueDate);
+                          return (
+                            <button
+                              key={`${task.scholarshipId}_${task.itemId}`}
+                              type="button"
+                              onClick={() => handleToggleChecklistTask(task)}
+                              className="w-full text-left p-3 rounded-xl bg-slate-950 hover:bg-slate-800 border border-slate-800 flex items-start gap-3 transition-colors"
+                            >
+                              {onUpdateScholarshipField ? (
+                                <Square size={16} className="text-slate-500 shrink-0 mt-0.5" />
+                              ) : (
+                                <CheckSquare size={16} className="text-indigo-400 shrink-0 mt-0.5" />
+                              )}
+                              <div className="min-w-0 flex-1 text-xs">
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <p className="font-semibold text-slate-100">{task.label}</p>
+                                  {dueMeta && (
+                                    <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[10px] font-bold tabular-nums shrink-0 ${dueMeta.cls}`}>
+                                      <Calendar size={10} /> {dueMeta.label}
+                                    </span>
+                                  )}
+                                </div>
+                                {task.notes && (
+                                  <p className="text-slate-400 mt-0.5 line-clamp-2">{task.notes}</p>
+                                )}
+                                <p className="text-slate-500 mt-0.5 truncate">{task.scholarshipName}</p>
+                              </div>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Unsubmitted Scholarships */}
+                  {savedUnsubmitted.length > 0 && (
+                    <div className="space-y-2">
+                      <h4 className="text-xs font-bold uppercase tracking-wider text-emerald-300 tabular-nums">
+                        Scholarships In Progress ({savedUnsubmitted.length})
+                      </h4>
+                      <div className="space-y-1.5">
+                        {savedUnsubmitted.slice(0, 8).map(({ sch, info }) => (
+                          <button
+                            key={sch.id}
+                            type="button"
+                            onClick={() => { setShowOngoingTasks(false); onOpenScholarships('tracker'); }}
+                            className="w-full text-left p-3 rounded-xl bg-slate-950 hover:bg-slate-800 border border-slate-800 flex items-center justify-between gap-3 transition-colors"
+                          >
+                            <div className="min-w-0 text-xs">
+                              <p className="font-bold text-slate-100 truncate">{sch.name}</p>
+                              <p className="text-slate-400 mt-0.5 truncate">
+                                {normalizeScholarshipStatus(sch.status)} · {sch.country || 'International'}
+                              </p>
+                            </div>
+                            <span className={`text-[11px] font-bold shrink-0 tabular-nums ${
+                              info.type === 'urgent' ? 'text-rose-300' : info.type === 'soon' ? 'text-amber-300' : 'text-emerald-300'
+                            }`}>
+                              {info.label}
+                            </span>
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Professor Follow-Ups */}
+                  {followUpsList.length > 0 && (
+                    <div className="space-y-2">
+                      <h4 className="text-xs font-bold uppercase tracking-wider text-rose-300 tabular-nums">
+                        Professor Follow-Ups Overdue ({followUpsList.length})
+                      </h4>
+                      <div className="space-y-1.5">
+                        {followUpsList.slice(0, 6).map((prof) => (
+                          <button
+                            key={prof.id}
+                            type="button"
+                            onClick={() => {
+                              setShowOngoingTasks(false);
+                              if (onSelectProf) onSelectProf(prof);
+                              else onOpenOutreach();
+                            }}
+                            className="w-full text-left p-3 rounded-xl bg-slate-950 hover:bg-slate-800 border border-slate-800 flex items-center justify-between gap-3 transition-colors"
+                          >
+                            <div className="min-w-0 text-xs">
+                              <p className="font-bold text-slate-100 truncate">{prof.name}</p>
+                              <p className="text-slate-400 mt-0.5 truncate">{prof.university || 'Target University'} · {prof.statusPhase}</p>
+                            </div>
+                            <span className="text-xs font-bold text-rose-300 shrink-0">Follow Up</span>
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Unemailed Professor Leads / Draft Ready */}
+                  {unemailedProfs.length > 0 && (
+                    <div className="space-y-2">
+                      <h4 className="text-xs font-bold uppercase tracking-wider text-sky-300 tabular-nums">
+                        Unsent Professor Outreach ({unemailedProfs.length})
+                      </h4>
+                      <div className="space-y-1.5">
+                        {unemailedProfs.slice(0, 6).map((prof) => (
+                          <button
+                            key={prof.id}
+                            type="button"
+                            onClick={() => {
+                              setShowOngoingTasks(false);
+                              if (onSelectProf) onSelectProf(prof);
+                              else onOpenOutreach();
+                            }}
+                            className="w-full text-left p-3 rounded-xl bg-slate-950 hover:bg-slate-800 border border-slate-800 flex items-center justify-between gap-3 transition-colors"
+                          >
+                            <div className="min-w-0 text-xs">
+                              <p className="font-bold text-slate-100 truncate">{prof.name}</p>
+                              <p className="text-slate-400 mt-0.5 truncate">
+                                {prof.university || 'Target University'} · {prof.statusPhase || 'Lead'}
+                                {prof.matchScore ? ` · ${prof.matchScore}% match` : ''}
+                              </p>
+                            </div>
+                            <span className="text-xs font-bold text-indigo-300 shrink-0">
+                              {prof.statusPhase === 'Draft Ready' ? 'Send Draft' : 'Email Prof'}
+                            </span>
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+
+            {/* Modal Footer */}
+            <div className="p-4 bg-slate-950 border-t border-slate-800 flex flex-wrap items-center justify-between gap-3 text-xs text-slate-400">
+              <span>Tip: Drafting/sending emails, saving scholarships, or advancing status extends your daily streak.</span>
+              <button
+                type="button"
+                onClick={() => setShowOngoingTasks(false)}
+                className="px-3.5 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-100 font-bold"
+              >
+                Done
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

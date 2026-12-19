@@ -1195,6 +1195,248 @@ Respond like a warm, thorough human academic counselor using concise structured 
   });
 }
 
+const ALLOWED_CHAT_MIME_TYPES = new Set([
+  'application/pdf',
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+]);
+const MAX_CHAT_ATTACHMENTS = 3;
+const MAX_ATTACHMENT_BYTES = 8 * 1024 * 1024; // 8 MB decoded
+
+function sanitizeChatAttachment(raw) {
+  if (!raw || typeof raw !== 'object') return { error: 'Invalid attachment payload.' };
+  const rawMime = String(raw.mimeType || raw.mime_type || '').trim().toLowerCase();
+  const mimeType = rawMime === 'image/jpg' ? 'image/jpeg' : rawMime;
+  if (!ALLOWED_CHAT_MIME_TYPES.has(mimeType)) {
+    return {
+      error: `Unsupported file type (${rawMime || 'unknown'}). Upload a PDF, PNG, JPG, or WebP file.`,
+    };
+  }
+
+  let data = String(raw.data || '').trim();
+  const commaIdx = data.indexOf(',');
+  if (data.startsWith('data:') && commaIdx !== -1) {
+    data = data.slice(commaIdx + 1).trim();
+  }
+  data = data.replace(/\s+/g, '');
+
+  if (!data || !/^[A-Za-z0-9+/=]+$/.test(data)) {
+    return { error: 'Uploaded file data is corrupted or invalid.' };
+  }
+
+  const estimatedBytes = Math.floor((data.length * 3) / 4);
+  if (estimatedBytes > MAX_ATTACHMENT_BYTES) {
+    return { error: 'Each uploaded file must be 8 MB or smaller.' };
+  }
+
+  const name = String(raw.name || (mimeType === 'application/pdf' ? 'document.pdf' : 'image')).trim().slice(0, 120);
+  return {
+    name,
+    mimeType,
+    data,
+    sizeBytes: estimatedBytes,
+    blockType: mimeType === 'application/pdf' ? 'document' : 'image',
+  };
+}
+
+async function handleScholarshipAppChat(req, res, uid) {
+  const {
+    scholarship = {},
+    question = '',
+    history = [],
+    attachments = [],
+    profile = {},
+  } = req.body || {};
+
+  const cleanName = String(scholarship?.name || '').trim();
+  if (!cleanName) {
+    return res.status(400).json({ error: 'Scholarship context is required.' });
+  }
+
+  const rawAttachments = Array.isArray(attachments) ? attachments : [];
+  if (rawAttachments.length > MAX_CHAT_ATTACHMENTS) {
+    return res.status(400).json({ error: `You can upload up to ${MAX_CHAT_ATTACHMENTS} files per message.` });
+  }
+
+  const cleanAttachments = [];
+  for (const att of rawAttachments) {
+    const parsed = sanitizeChatAttachment(att);
+    if (parsed.error) {
+      return res.status(400).json({ error: 'INVALID_ATTACHMENT', message: parsed.error });
+    }
+    cleanAttachments.push(parsed);
+  }
+
+  const cleanQuestion = String(question || '').trim();
+  if (!cleanQuestion && cleanAttachments.length === 0) {
+    return res.status(400).json({ error: 'Please enter a question or attach a PDF/image to review.' });
+  }
+
+  const apiKey = process.env.GEMINI_API_KEY || process.env.GEMINI_API_SECRET_KEY;
+  if (!apiKey) {
+    return res.status(500).json({ error: 'GEMINI_API_KEY_MISSING', message: 'Gemini API key is not configured. Please add GEMINI_API_KEY in Settings > Secrets.' });
+  }
+
+  const { tier, draftsUsed, userRef } = await getUserQuotaState(uid);
+  if (tier === 'free' && draftsUsed >= 10) {
+    return res.status(403).json({ error: 'LIMIT_REACHED' });
+  }
+
+  const ai = new GoogleGenAI({
+    apiKey,
+    httpOptions: {
+      headers: {
+        'User-Agent': 'aistudio-build',
+      },
+    },
+  });
+
+  const todayIso = new Date().toISOString().slice(0, 10);
+  const applicantName = String(profile.fullName || '').trim();
+  const checklistText = Array.isArray(scholarship.checklistItems) && scholarship.checklistItems.length > 0
+    ? scholarship.checklistItems
+        .slice(0, 20)
+        .map((item) => `[${item.completed ? 'x' : ' '}] ${item.label || item.title || item}`)
+        .join('\n')
+    : 'Not generated yet.';
+
+  const requiredDocsText = Array.isArray(scholarship.requiredDocuments) && scholarship.requiredDocuments.length > 0
+    ? scholarship.requiredDocuments.join('; ')
+    : 'Not specified yet — verify on official portal.';
+
+  const criteriaText = Array.isArray(scholarship.criteriaEvaluation) && scholarship.criteriaEvaluation.length > 0
+    ? scholarship.criteriaEvaluation
+        .slice(0, 11)
+        .map((c) => `- ${c.criterion}: ${c.status} (${c.detail})`)
+        .join('\n')
+    : 'No 11-criteria audit saved yet.';
+
+  const conversationHistory = (Array.isArray(history) ? history : [])
+    .slice(-10)
+    .map((m) => {
+      const role = m?.role === 'user' ? 'Student' : 'Application Guide';
+      const filesNote = Array.isArray(m?.attachments) && m.attachments.length > 0
+        ? ` [Attached earlier: ${m.attachments.map((f) => f.name).join(', ')}]`
+        : '';
+      return `${role}${filesNote}: ${String(m?.text || '').slice(0, 1200)}`;
+    })
+    .join('\n\n');
+
+  const systemInstruction = [
+    `You are a dedicated, senior Scholarship Application Guide specifically assigned to help the student complete their application for "${cleanName}" (today is ${todayIso}).`,
+    applicantName
+      ? `The student's name is ${applicantName}.`
+      : 'Do not invent or assume a personal name for the student.',
+    'Guide them through every stage of the application process: (1) Eligibility & Track Selection, (2) Document Preparation & Review (CV, Transcript, MOI/IELTS, SOP/Motivation Letter, LORs, Research Proposal), (3) Application Portal Form Completion & Error Troubleshooting, and (4) Submission & Interview Prep.',
+    'When the student uploads a PDF or image (such as a CV, transcript, MOI certificate, SOP draft, recommendation letter, official call PDF, or portal screenshot), carefully read and inspect the actual document/image contents. Give concrete, line-by-line or field-by-field feedback, call out exact strengths and issues, and explain what to fix before uploading to the official portal.',
+    'Be honest and practical: never guarantee admission or scholarship funding, clearly flag anything that must be verified on the official portal, and end complex guidance with clear next action steps.',
+    'Whenever you provide concrete next action steps, assign a realistic target deadline (YYYY-MM-DD, on or after today and before the scholarship closing deadline when known) to each step, AND append a single machine-readable block at the very end of your message in this exact format: <ACTION_TASKS_JSON>[{"title":"Short step title","detail":"1 concise sentence explaining what to do","dueDate":"YYYY-MM-DD"}]</ACTION_TASKS_JSON>. Include 2 to 5 concrete actionable steps. Do NOT mention this tag to the user.',
+    'Format replies clearly with concise headings, bullet points, and bold labels where helpful.',
+  ].join(' ');
+
+  const effectiveQuestion = cleanQuestion || 'Please carefully analyze the attached file(s) for this scholarship application, highlight key findings or issues, and tell me exact next steps.';
+
+  const contextPrompt = `=== TARGET SCHOLARSHIP APPLICATION ===
+- Name: ${cleanName}
+- Provider: ${scholarship.provider || 'Official Provider'}
+- Country: ${scholarship.country || 'International'}
+- Degree Levels: ${(scholarship.degreeLevels || []).join(', ') || 'Verify'}
+- Disciplines: ${(scholarship.eligibleDisciplines || []).join(', ') || 'Verify'}
+- Funding Coverage: ${scholarship.fundingCoverage || scholarship.amount || 'Verify on official site'}
+- Closing Deadline: ${scholarship.closingDate || scholarship.resultDate || 'Check official portal'} (Status: ${scholarship.deadlineStatus || 'Check Official Site'})
+- Academic Requirements: ${scholarship.academicRequirements || 'Verify on official portal'}
+- Language / MOI Rules: ${scholarship.languageRequirements || 'Verify on official portal'}
+- Official URL: ${scholarship.officialUrl || scholarship.portalUrl || 'Not recorded'}
+- Current Tracker Stage: ${scholarship.status || 'Saved'}
+- Match Assessment: ${scholarship.classification || 'Unscored'}${typeof scholarship.matchPercentage === 'number' ? ` (${scholarship.matchPercentage}%)` : ''}
+- Required Documents: ${requiredDocsText}
+
+11-Criteria Audit:
+${criteriaText}
+
+Application Checklist Progress:
+${checklistText}
+
+=== STUDENT DOCUMENT VAULT PROFILE ===
+- Full Name: ${profile.fullName || 'Unspecified'}
+- Nationality: ${profile.nationality || 'Unspecified'} | Residence: ${profile.residenceCountry || 'Unspecified'} | Study Country: ${profile.currentStudyCountry || 'Unspecified'}
+- Highest Qualification: ${profile.highestQualification || 'Unspecified'} (${profile.currentDegreeLevel || 'Unspecified'}) from ${profile.currentInstitution || 'Unspecified'}
+- Discipline: ${profile.academicDiscipline || 'Unspecified'} | CGPA: ${profile.cgpa || 'Unspecified'} | Graduation Year: ${profile.graduationYear || 'Unspecified'}
+- English Status: ${profile.englishTestType || 'Not Taken Yet'} ${profile.englishScore || ''}
+- Standardized Tests: ${profile.standardizedTestType || 'None'} ${profile.standardizedScore || ''}
+- Research Focus: ${profile.ongoingResearch || 'Unspecified'}
+- Preferred Destinations: ${profile.preferredDestinations || 'Unspecified'}
+- Target Degrees: ${profile.targetDegree || 'Unspecified'} | Funding Goal: ${profile.fundingPreference || 'Unspecified'}
+- Vault Documents Attached: CV=${profile.cvSummary ? 'Yes' : 'Missing'} | SOP=${profile.hasSop || profile.sopSummary ? 'Yes' : 'Missing'} | Research Proposal=${profile.hasProposal || profile.proposalSummary ? 'Yes' : 'Missing'}
+${profile.cvSummary ? `- CV Content:\n${String(profile.cvSummary).slice(0, 3500)}` : ''}
+${profile.sopSummary ? `- SOP Draft Excerpt:\n${String(profile.sopSummary).slice(0, 1200)}` : ''}
+${profile.proposalSummary ? `- Research Proposal Excerpt:\n${String(profile.proposalSummary).slice(0, 1200)}` : ''}
+
+${conversationHistory ? `=== CONVERSATION HISTORY ===\n${conversationHistory}\n` : ''}${cleanAttachments.length > 0 ? `=== ATTACHED FILES IN THIS MESSAGE ===\n${cleanAttachments.map((f, i) => `${i + 1}. ${f.name} (${f.mimeType})`).join('\n')}\n` : ''}
+=== STUDENT MESSAGE ===
+${effectiveQuestion}`;
+
+  const inputBlocks = [
+    ...cleanAttachments.map((f) => ({
+      type: f.blockType,
+      mime_type: f.mimeType,
+      data: f.data,
+    })),
+    {
+      type: 'text',
+      text: contextPrompt,
+    },
+  ];
+
+  const { response, modelUsed } = await generateWithFallback(ai, {
+    contents: inputBlocks,
+    config: { systemInstruction },
+    allowUngroundedFallback: false,
+  });
+
+  await deductUserQuota(uid, tier, userRef);
+
+  let rawAnswer = (response?.text || '').trim();
+  const suggestedTasks = [];
+  const tasksTagMatch = rawAnswer.match(/<ACTION_TASKS_JSON>\s*([\s\S]*?)\s*<\/ACTION_TASKS_JSON>/i);
+  if (tasksTagMatch) {
+    rawAnswer = rawAnswer.replace(tasksTagMatch[0], '').trim();
+    const parsedArr = extractJSONArray(tasksTagMatch[1]);
+    if (Array.isArray(parsedArr)) {
+      const todayMs = Date.parse(todayIso);
+      for (const item of parsedArr.slice(0, 5)) {
+        const title = String(item?.title || '').trim().slice(0, 120);
+        if (!title) continue;
+        const detail = String(item?.detail || '').trim().slice(0, 240);
+        const rawDue = String(item?.dueDate || '').trim();
+        let dueDate = '';
+        if (/^\d{4}-\d{2}-\d{2}$/.test(rawDue)) {
+          const parsedDue = Date.parse(rawDue);
+          if (!Number.isNaN(parsedDue) && parsedDue >= todayMs) {
+            dueDate = rawDue;
+          }
+        }
+        if (!dueDate) {
+          const fallback = new Date(todayMs + (suggestedTasks.length + 1) * 2 * 24 * 60 * 60 * 1000);
+          dueDate = fallback.toISOString().slice(0, 10);
+        }
+        suggestedTasks.push({ title, detail, dueDate });
+      }
+    }
+  }
+
+  return res.status(200).json({
+    answer: rawAnswer,
+    suggestedTasks,
+    modelUsed,
+    attachmentsAnalyzed: cleanAttachments.map((f) => ({
+      name: f.name,
+      mimeType: f.mimeType,
+    })),
+  });
+}
+
 async function handleScholarshipReadiness(req, res, uid) {
   const { scholarship = {}, profile = {} } = req.body || {};
   if (!scholarship?.name) {
@@ -1607,6 +1849,9 @@ export default async function handler(req, res) {
     }
     if (action === 'program_deep_research') {
       return await handleProgramDeepResearch(req, res, uid);
+    }
+    if (action === 'scholarship_app_chat') {
+      return await handleScholarshipAppChat(req, res, uid);
     }
 
     if (!prompt || typeof prompt !== 'string') {
