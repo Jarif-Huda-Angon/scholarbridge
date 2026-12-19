@@ -215,7 +215,7 @@ function withTimeout(promise, ms, label = 'AI request') {
   });
 }
 
-async function callGeminiInteractionWithRetry(ai, params, timeoutMs = 35000) {
+async function callGeminiInteractionWithRetry(ai, params, timeoutMs = 75000) {
   const delays = [750, 1500];
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
@@ -291,13 +291,25 @@ async function generateWithFallback(ai, { contents, config = {}, allowUngrounded
   let lastError = null;
   for (let i = 0; i < attempts.length; i++) {
     const attempt = attempts[i];
+    const currentNow = Date.now();
+    if (
+      (attempt.model === 'gemini-4-hydrogen' && currentNow < hydrogenBlockedUntil) ||
+      (attempt.grounded && currentNow < groundedSearchBlockedUntil)
+    ) {
+      continue;
+    }
+    const perAttemptTimeout = attempt.grounded ? 12000 : 75000;
     try {
-      const interaction = await callGeminiInteractionWithRetry(ai, {
-        model: attempt.model,
-        input: contents,
-        ...(systemInstruction ? { system_instruction: systemInstruction } : {}),
-        ...(attempt.tools ? { tools: attempt.tools } : {}),
-      });
+      const interaction = await callGeminiInteractionWithRetry(
+        ai,
+        {
+          model: attempt.model,
+          input: contents,
+          ...(systemInstruction ? { system_instruction: systemInstruction } : {}),
+          ...(attempt.tools ? { tools: attempt.tools } : {}),
+        },
+        perAttemptTimeout
+      );
       return {
         response: {
           text: interaction?.output_text || '',
@@ -310,7 +322,14 @@ async function generateWithFallback(ai, { contents, config = {}, allowUngrounded
       lastError = error;
       const status = Number(error?.status || error?.statusCode) || 0;
       const msg = String(error?.message || '');
-      if (status === 429 || msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED')) {
+      const isQuotaOrTimeout =
+        status === 429 ||
+        status === 504 ||
+        error?.code === 'UPSTREAM_TIMEOUT' ||
+        msg.includes('429') ||
+        msg.includes('RESOURCE_EXHAUSTED');
+
+      if (isQuotaOrTimeout) {
         if (attempt.model === 'gemini-4-hydrogen') {
           hydrogenBlockedUntil = Date.now() + MODEL_COOLDOWN_MS;
         }
@@ -338,6 +357,13 @@ function mapGeminiApiError(error) {
       status: 429,
       error: 'RATE_LIMIT_EXCEEDED',
       message: 'Gemini API quota or rate limit exceeded (429 RESOURCE_EXHAUSTED). Wait a minute and retry, or select a billing-enabled API key in Settings > Secrets.',
+    };
+  }
+  if (status === 504 || error?.code === 'UPSTREAM_TIMEOUT' || msg.includes('timed out')) {
+    return {
+      status: 504,
+      error: 'UPSTREAM_TIMEOUT',
+      message: 'The AI counselor took too long to respond. Please retry or narrow your query slightly.',
     };
   }
   if (status === 503 || msg.includes('503') || msg.includes('UNAVAILABLE')) {
@@ -631,29 +657,43 @@ function findMatchingRegistryItem(rawName = '', rawUrl = '') {
   );
 }
 
+function parseCompactCriterionEntry(entry, defaultLabel) {
+  if (!entry) return null;
+  if (typeof entry === 'string') {
+    const raw = entry.trim();
+    if (!raw) return null;
+    const pipeIdx = raw.indexOf('|');
+    const colonIdx = raw.indexOf(':');
+    const sepIdx = pipeIdx !== -1 ? pipeIdx : colonIdx;
+    if (sepIdx !== -1) {
+      const rawStatus = raw.slice(0, sepIdx).trim();
+      const detail = raw.slice(sepIdx + 1).trim() || 'Confirm on official portal.';
+      const status = ['Met', 'Needs Confirmation', 'Not Met'].includes(rawStatus)
+        ? rawStatus
+        : 'Needs Confirmation';
+      return { criterion: defaultLabel, status, detail };
+    }
+    return { criterion: defaultLabel, status: 'Needs Confirmation', detail: raw };
+  }
+  if (typeof entry === 'object' && entry.detail) {
+    const status = ['Met', 'Needs Confirmation', 'Not Met'].includes(String(entry.status || '').trim())
+      ? String(entry.status).trim()
+      : 'Needs Confirmation';
+    return {
+      criterion: String(entry.criterion || defaultLabel).trim(),
+      status,
+      detail: String(entry.detail).trim(),
+    };
+  }
+  return null;
+}
+
 function buildNormalizedCriteriaEvaluation(rawCriteria, rawItem, profile = {}) {
   const provided = Array.isArray(rawCriteria) ? rawCriteria : [];
-  if (provided.length >= 11) {
-    return provided.slice(0, 11).map((c, idx) => ({
-      criterion: String(c?.criterion || ELEVEN_CRITERIA_LABELS[idx]).trim(),
-      status: ['Met', 'Needs Confirmation', 'Not Met'].includes(String(c?.status || '').trim())
-        ? String(c.status).trim()
-        : 'Needs Confirmation',
-      detail: String(c?.detail || 'Confirm on official portal.').trim(),
-    }));
-  }
 
   return ELEVEN_CRITERIA_LABELS.map((label, idx) => {
-    const match = provided[idx];
-    if (match && match.detail) {
-      return {
-        criterion: String(match.criterion || label).trim(),
-        status: ['Met', 'Needs Confirmation', 'Not Met'].includes(String(match.status || '').trim())
-          ? String(match.status).trim()
-          : 'Needs Confirmation',
-        detail: String(match.detail).trim(),
-      };
-    }
+    const parsed = parseCompactCriterionEntry(provided[idx], label);
+    if (parsed) return parsed;
 
     const fallbackDetails = [
       `Applicant: ${profile.nationality || 'Unspecified'} vs Eligible: ${rawItem?.eligibleNationalities || 'Verify on portal'}`,
@@ -692,9 +732,33 @@ function normalizeScholarshipItem(raw, idx, sources, grounded, verifiedAt, fallb
     : registryMatch?.officialUrl || matchedSource?.uri || '';
 
   const registryVerified = Boolean(registryMatch);
-  const satisfiedRequirements = normalizeStringArray(raw?.satisfiedRequirements);
-  const uncertainRequirements = normalizeStringArray(raw?.uncertainRequirements);
-  const unmetRequirements = normalizeStringArray(raw?.unmetRequirements);
+  const criteriaEvaluation = buildNormalizedCriteriaEvaluation(
+    raw?.criteriaEvaluation || raw?.criteriaStatuses,
+    raw,
+    profile
+  );
+
+  let satisfiedRequirements = normalizeStringArray(raw?.satisfiedRequirements);
+  if (satisfiedRequirements.length === 0) {
+    satisfiedRequirements = criteriaEvaluation
+      .filter((c) => c.status === 'Met')
+      .map((c) => `${c.criterion.replace(/^\d+\.\s*/, '')}: ${c.detail}`);
+  }
+
+  let uncertainRequirements = normalizeStringArray(raw?.uncertainRequirements);
+  if (uncertainRequirements.length === 0) {
+    uncertainRequirements = criteriaEvaluation
+      .filter((c) => c.status === 'Needs Confirmation')
+      .map((c) => `${c.criterion.replace(/^\d+\.\s*/, '')}: ${c.detail}`);
+  }
+
+  let unmetRequirements = normalizeStringArray(raw?.unmetRequirements);
+  if (unmetRequirements.length === 0) {
+    unmetRequirements = criteriaEvaluation
+      .filter((c) => c.status === 'Not Met')
+      .map((c) => `${c.criterion.replace(/^\d+\.\s*/, '')}: ${c.detail}`);
+  }
+
   const additionalInfoNeeded = normalizeStringArray(raw?.additionalInfoNeeded);
 
   if (!grounded && !registryVerified && !uncertainRequirements.some((r) => r.toLowerCase().includes('official portal'))) {
@@ -714,11 +778,11 @@ function normalizeScholarshipItem(raw, idx, sources, grounded, verifiedAt, fallb
 
   // Deterministic safeguard:
   // - Any confirmed unmet mandatory requirement => Not Eligible
-  // - Never Strong Match if unverified without either live search OR verified registry backing, or if critical gaps exist
+  // - Never Strong Match if unverified without either live search OR verified registry backing, or if major gaps exist
   if (unmetRequirements.length > 0) {
     classification = 'Not Eligible';
     matchPercentage = Math.min(matchPercentage, 48);
-  } else if ((!grounded && !registryVerified) || uncertainRequirements.length > 2) {
+  } else if ((!grounded && !registryVerified) || uncertainRequirements.length > 4) {
     if (classification === 'Strong Match') {
       classification = 'Potential Match';
     }
@@ -742,8 +806,6 @@ function normalizeScholarshipItem(raw, idx, sources, grounded, verifiedAt, fallb
   const sourceLinks = Array.isArray(raw?.sourceLinks) && raw.sourceLinks.length > 0
     ? raw.sourceLinks.filter((u) => /^https?:\/\//i.test(String(u))).slice(0, 4)
     : [officialUrl, registryMatch?.officialUrl, matchedSource?.uri].filter((u, i, arr) => u && arr.indexOf(u) === i);
-
-  const criteriaEvaluation = buildNormalizedCriteriaEvaluation(raw?.criteriaEvaluation, raw, profile);
 
   return {
     id: `disc_${slugify(name)}_${idx}`,
@@ -875,69 +937,57 @@ async function handleScholarshipScout(req, res, uid) {
   });
 
   const todayIso = new Date().toISOString().slice(0, 10);
-  const registryCandidates = selectRelevantRegistryScholarships({ query: cleanQuery, filters, profile });
+  const registryCandidates = selectRelevantRegistryScholarships({ query: cleanQuery, filters, profile }).slice(0, 10);
   const registryContext = registryCandidates
     .map(
       (c, i) =>
-        `${i + 1}. ${c.name} (${c.country}) | Degrees: ${c.degreeLevels.join('/')} | Funding: ${c.amount} | GPA/Academic: ${c.academicRequirements} | Language: ${c.languageRequirements} | Age/Grad: ${c.ageOrGraduationNotes} | Cycle: ${c.typicalCycle} | URL: ${c.officialUrl}`
+        `${i + 1}. ${c.name} (${c.country}) | ${c.degreeLevels.join('/')} | ${c.amount} | GPA: ${c.academicRequirements} | Lang: ${c.languageRequirements} | URL: ${c.officialUrl}`
     )
     .join('\n');
 
   const profileSummary = [
     `Full Name: ${profile.fullName || 'Student'}`,
     `Nationality: ${profile.nationality || 'Unknown'}`,
-    `Country of Residence: ${profile.residenceCountry || 'Unknown'}`,
-    `Current Country of Study: ${profile.currentStudyCountry || 'Unknown'}`,
-    `Highest Completed Qualification: ${profile.highestQualification || 'Unknown'}`,
-    `Current Degree Level: ${profile.currentDegreeLevel || 'Unknown'}`,
-    `Academic Discipline / Field: ${profile.academicDiscipline || 'Unknown'}`,
-    `Current Institution: ${profile.currentInstitution || 'Unknown'}`,
-    `CGPA / GPA / Percentage: ${profile.cgpa || 'Unknown'}`,
-    `Graduation Year: ${profile.graduationYear || 'Unknown'}`,
-    `English Proficiency: ${profile.englishTestType || 'Not Taken Yet'} ${profile.englishScore ? `(${profile.englishScore})` : ''}`.trim(),
-    `Standardized Tests (GRE/GMAT): ${profile.standardizedTestType || 'None'} ${profile.standardizedScore ? `(${profile.standardizedScore})` : ''}`.trim(),
-    `Research Interests & Experience: ${profile.ongoingResearch || 'Unknown'}`,
-    `Preferred Destinations: ${profile.preferredDestinations || country || 'Any'}`,
-    `Target Degree Level: ${degreeLevel || profile.targetDegree || 'Any'}`,
-    `Funding Preference: ${fundingType || profile.fundingPreference || 'Any'}`,
-    profile.cvSummary ? `CV Highlights: ${String(profile.cvSummary).slice(0, 700)}` : '',
+    `Residence / Study: ${profile.residenceCountry || 'Unknown'} / ${profile.currentStudyCountry || 'Unknown'}`,
+    `Qualification: ${profile.highestQualification || 'Unknown'} (${profile.currentDegreeLevel || 'Unknown'})`,
+    `Discipline: ${profile.academicDiscipline || 'Unknown'}`,
+    `Institution: ${profile.currentInstitution || 'Unknown'}`,
+    `CGPA: ${profile.cgpa || 'Unknown'} | Grad Year: ${profile.graduationYear || 'Unknown'}`,
+    `English: ${profile.englishTestType || 'Not Taken Yet'} ${profile.englishScore || ''}`.trim(),
+    `Tests: ${profile.standardizedTestType || 'None'} ${profile.standardizedScore || ''}`.trim(),
+    `Research: ${profile.ongoingResearch || 'Unknown'}`,
+    `Destinations: ${profile.preferredDestinations || country || 'Any'}`,
+    `Target Degree: ${degreeLevel || profile.targetDegree || 'Any'} | Funding: ${fundingType || profile.fundingPreference || 'Any'}`,
+    profile.cvSummary ? `CV: ${String(profile.cvSummary).slice(0, 350)}` : '',
   ].filter(Boolean).join('\n- ');
 
   const systemInstruction = [
     'You are an expert human International Scholarship & Academic Admissions Counselor.',
-    `Today is ${todayIso}. Your job is to evaluate the student's complete academic history and Document Vault like a dedicated advisor searching globally across government scholarships, international consortia, and university-funded fellowships/assistantships.`,
-    `CRITICAL DEADLINE RULE: ONLY recommend scholarships that are currently OPEN, UPCOMING (closing on or after ${todayIso} / 2027 intake cycles), or rolling/ongoing. NEVER return scholarships whose deadline has already passed.`,
-    'NEVER classify a student as eligible based only on field of study or degree level. Explicitly audit all 11 eligibility criteria (nationality, academic qualification, GPA/CGPA, discipline, degree level, language/IELTS/MOI, age restrictions, graduation year & work/research experience, study destination, funding preference, programme-specific rules).',
-    'Be rigorously honest: if a student has "English: Not Taken Yet", distinguish clearly between scholarships that accept MOI (University English Proficiency Letter) vs scholarships requiring IELTS/TOEFL; if a scholarship requires 2+ years work experience (e.g., DAAD EPOS, Chevening, Swedish Institute) or a higher GPA (e.g., ETH ESOP / Clarendon 3.7+), flag that honestly in unmetRequirements or uncertainRequirements!',
-    'Never fabricate URLs, stipends, or eligibility rules. Prefer verified official URLs from the Verified Registry Context or Google Search; if a cycle-specific closing date is not verified for the current year, state the typical annual window or "Upcoming — verify exact date on official site".',
-    'Respond ONLY with a valid JSON object matching the exact schema below. Do not include markdown fences or text outside the JSON object.',
+    `Today is ${todayIso}. Recommend 6 to 8 currently OPEN or UPCOMING (closing >= ${todayIso}) scholarships globally from government, consortium, and university-funded sources. NEVER return closed/expired scholarships.`,
+    'Evaluate all 11 criteria (1.Nationality, 2.Qualification, 3.GPA/CGPA, 4.Discipline, 5.Degree, 6.Language/IELTS/MOI, 7.Age, 8.GradYear/Experience, 9.Destination, 10.Funding, 11.Programme Rules). Mark "Not Met" ONLY for confirmed disqualifiers (never for pending English/GRE tests—use "Needs Confirmation"). Never mark Strong Match based solely on field/degree.',
+    'Keep every field ultra-concise (short phrases/1 sentence) so JSON generates cleanly and fast. Return ONLY valid JSON, no markdown fences.',
   ].join(' ');
 
-  const prompt = `Act as this student's personal academic counselor. Search across BOTH the Verified Official Global Scholarship Registry below AND additional real university-funded fellowships/assistantships worldwide (such as specific US R1 PhD/MS assistantships, UK/German/European university awards, and Asian/global scholarships) to deliver 9 to 12 diverse, currently open or upcoming (closing >= ${todayIso}) opportunities matching their profile and request.
+  const prompt = `Search across the Verified Registry and real university-funded fellowships/assistantships worldwide to recommend 6 to 8 open/upcoming (closing >= ${todayIso}) opportunities for this student.
 
-Student's Natural-Language Request: "${cleanQuery || 'Analyze my complete academic history and recommend the best open scholarships worldwide for my background.'}"
-Active Search Scope:
-- Country / Region Scope: ${country || profile.preferredDestinations || 'Worldwide (prioritize preferred destinations + top global fits)'}
-- Target Degree Level(s): ${degreeLevel || profile.targetDegree || 'Any'} (Note: if student targets US and holds a 4-yr Bachelor's, explicitly consider direct-entry US PhD Assistantships alongside Master's!)
-- Subject / Discipline: ${subject || profile.academicDiscipline || 'Any'}
-- Funding Coverage Goal: ${fundingType || profile.fundingPreference || 'Any'}
+Request: "${cleanQuery || 'Analyze my academic history and recommend the best open scholarships worldwide.'}"
+Filters: Country=${country || profile.preferredDestinations || 'Worldwide'} | Degree=${degreeLevel || profile.targetDegree || 'Any'} | Subject=${subject || profile.academicDiscipline || 'Any'} | Funding=${fundingType || profile.fundingPreference || 'Any'}
 
-Complete Student Academic History & Document Vault:
+Profile:
 - ${profileSummary}
 
-Verified Official Global Scholarship Registry Context (use these verified URLs & rules when relevant, AND supplement with real university-level awards):
+Verified Registry:
 ${registryContext}
 
-Return STRICTLY a valid JSON object with two top-level keys:
+Return STRICTLY valid JSON:
 {
   "counselorBrief": {
-    "summary": "3-4 sentence human-counselor executive assessment tailored to their exact nationality, degree, CGPA, English/MOI status, and destinations.",
-    "profileStrengths": ["2-3 concrete strengths from their profile/CV"],
-    "profileGaps": ["2-3 concrete gaps or missing tests/documents impacting eligibility right now"],
-    "recommendedStrategy": "2-3 sentence actionable game plan (e.g., immediate MOI-friendly targets vs IELTS-unlocked targets vs direct US PhD/RA pathways)."
+    "summary": "2 concise sentences referencing nationality, CGPA, English/MOI status, and destinations.",
+    "profileStrengths": ["2 short bullets"],
+    "profileGaps": ["2 short bullets"],
+    "recommendedStrategy": "1-2 sentence actionable plan."
   },
   "scholarships": [
-    // 9 to 12 open/upcoming scholarships ordered from strongest fit / highest strategic value to reach/unmet learning targets
     {
       "name": "string",
       "provider": "string",
@@ -945,36 +995,30 @@ Return STRICTLY a valid JSON object with two top-level keys:
       "degreeLevels": ["string"],
       "eligibleDisciplines": ["string"],
       "fundingCoverage": "Fully Funded | Tuition Waiver + Stipend | Tuition Waiver | Partial Funding | Research Grant",
-      "amount": "string",
-      "tuitionCoverage": "string",
-      "monthlyStipend": "string",
-      "travelAccommodation": "string",
-      "overview": "2-3 sentence objective overview",
-      "eligibleNationalities": "string",
-      "eligibleAcademicBackgrounds": "string",
-      "academicRequirements": "string",
-      "languageRequirements": "string",
-      "ageOrGraduationNotes": "string",
-      "requiredDocuments": ["string"],
-      "applicationProcedure": ["string"],
-      "openingDate": "string",
-      "closingDate": "YYYY-MM-DD when known for current/2027 cycle, or clear upcoming window e.g. 'Annual: Oct–Jan (Upcoming 2027 cycle)'",
+      "amount": "short string",
+      "overview": "1 concise sentence",
+      "academicRequirements": "short string",
+      "languageRequirements": "short string",
+      "closingDate": "YYYY-MM-DD or clear upcoming cycle window",
       "deadlineStatus": "Open | Upcoming | Check Official Site",
       "officialUrl": "https://...",
       "classification": "Strong Match | Potential Match | Not Eligible",
       "matchPercentage": number,
-      "whyItMatches": "2-3 sentence counselor explanation",
-      "satisfiedRequirements": ["string"],
-      "uncertainRequirements": ["string"],
-      "unmetRequirements": ["string"],
-      "additionalInfoNeeded": ["string"],
-      "criteriaEvaluation": [
-        // MUST contain all 11 criteria in order 1..11
-        {
-          "criterion": "1. Nationality & Eligible Countries",
-          "status": "Met | Needs Confirmation | Not Met",
-          "detail": "Specific comparison against student profile"
-        }
+      "whyItMatches": "1 concise sentence explaining profile fit",
+      "additionalInfoNeeded": ["1-2 short items"],
+      "applicationProcedure": ["3 ultra-short steps"],
+      "criteriaStatuses": [
+        "Met | 4-7 word note",
+        "Met | 4-7 word note",
+        "Needs Confirmation | 4-7 word note",
+        "Met | 4-7 word note",
+        "Met | 4-7 word note",
+        "Needs Confirmation | 4-7 word note",
+        "Needs Confirmation | 4-7 word note",
+        "Met | 4-7 word note",
+        "Met | 4-7 word note",
+        "Met | 4-7 word note",
+        "Needs Confirmation | 4-7 word note"
       ]
     }
   ]
