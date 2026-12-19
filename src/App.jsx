@@ -16,6 +16,7 @@ import { auth, db, isFirebaseConfigured } from './firebase';
 import LandingScreen from './LandingScreen';
 import ScholarshipWorkspace from './components/ScholarshipWorkspace';
 import CommandDashboard from './components/CommandDashboard';
+import GmailOutreachBar from './components/GmailOutreachBar';
 import {
   SCHOLARSHIP_STATUSES,
   DEGREE_LEVEL_OPTIONS,
@@ -110,6 +111,14 @@ const EMAIL_PURPOSE_OPTIONS = [
     description: 'Open inquiry for any funded role, supervision, internship, or lab opening',
     instruction:
       'Lead with genuine appreciation and a specific observation from their research, connect your academic profile from the Document Vault, and politely ask if they have any suitable opportunity in their group — whether funded graduate admission, research assistantship, collaboration, or visiting research — stating you are eagerly open to contributing.',
+  },
+  {
+    id: 'phd_ms_opportunity',
+    label: 'Ask for PhD or MS Opportunity',
+    shortLabel: 'PhD / MS Opportunity',
+    description: 'Inquire directly about upcoming PhD or MS openings and lab funding',
+    instruction:
+      'Lead with genuine, specific engagement with their recent research paper, connect your academic preparation, publications, and projects from the Document Vault, and clearly ask whether they anticipate recruiting prospective PhD or MS students (or have funded GRA/TA/fellowship positions available) for the upcoming intake — warmly expressing that you would be eager to apply and contribute to their lab.',
   },
 ];
 
@@ -512,7 +521,7 @@ export default function App() {
   const [crmModal, setCrmModal] = useState(null);
 
   // Form State
-  const [newProfForm, setNewProfForm] = useState({ name: '', university: '', department: '', country: '', researchTags: '', latestPaper: '', statusPhase: 'Lead' });
+  const [newProfForm, setNewProfForm] = useState({ name: '', email: '', university: '', department: '', country: '', researchTags: '', latestPaper: '', statusPhase: 'Lead' });
   const [newUniName, setNewUniName] = useState('');
   const [newUniCountry, setNewUniCountry] = useState('');
   const [newCountryName, setNewCountryName] = useState('');
@@ -973,7 +982,7 @@ export default function App() {
   const handleManualAddProf = (e) => {
     e.preventDefault();
     executeAddProf(newProfForm);
-    setNewProfForm({ name: '', university: '', department: '', country: '', researchTags: '', latestPaper: '', statusPhase: 'Lead' });
+    setNewProfForm({ name: '', email: '', university: '', department: '', country: '', researchTags: '', latestPaper: '', statusPhase: 'Lead' });
     setCrmModal(null);
   };
 
@@ -1100,7 +1109,7 @@ export default function App() {
     const cvSnippet = (vaultData.cvText || '').trim().slice(0, 500);
     const proposalSnippet = (vaultData.proposalText || '').trim().slice(0, 300);
     let prompt = `I am a prospective ${vaultData.targetDegree || 'graduate'} student (CGPA: ${vaultData.cgpa || 'N/A'}) researching ${vaultData.ongoingResearch}. ${cvSnippet ? `CV summary: ${cvSnippet}. ` : ''}${proposalSnippet ? `Research proposal context: ${proposalSnippet}. ` : ''}Suggest 3 highly relevant professors matching this background.
-    Format STRICTLY as a JSON array with these exact keys: "name", "university", "department", "country", "latestPaper", "matchReason", "researchTags" (this must be an array of strings). `;
+    Format STRICTLY as a JSON array with these exact keys: "name", "email" (only include the official publicly listed academic email if you are confident it is real, otherwise ""), "university", "department", "country", "latestPaper", "matchReason", "researchTags" (this must be an array of strings). `;
 
     if (universityName) {
       const existingProfs = professors.filter(p => p.university.toLowerCase() === universityName.toLowerCase());
@@ -1557,6 +1566,33 @@ ${signOffName}${vaultQualification || vaultInstitution ? `\n${[vaultQualificatio
     setIsDraftingEmail(false);
   };
 
+  const handleFindProfEmail = async (prof) => {
+    const user = isFirebaseConfigured ? auth?.currentUser : getStoredLocalUser();
+    if (!user) {
+      throw new Error('Authentication required. Please sign in again.');
+    }
+    const response = await fetch('/api/generate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        action: 'find_prof_email',
+        uid: user.uid,
+        name: prof?.name || '',
+        university: prof?.university || '',
+        department: prof?.department || '',
+        country: prof?.country || '',
+      }),
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      throw new Error(data?.message || data?.error || 'Could not look up professor email.');
+    }
+    if (data?.email && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(data.email).trim())) {
+      handleProfUpdate(prof.id, 'email', String(data.email).trim());
+    }
+    return data;
+  };
+
   const handleDrop = (e, targetColumn) => {
     e.preventDefault();
     if (draggedProfId) handleProfUpdate(draggedProfId, 'statusPhase', targetColumn);
@@ -1857,7 +1893,8 @@ ${signOffName}${vaultQualification || vaultInstitution ? `\n${[vaultQualificatio
                     {uniHubAiResults.map((res, i) => (
                       <div key={i} className="bg-slate-900 border border-slate-800 p-4 rounded-lg flex flex-col">
                         <h4 className="font-bold text-slate-200">{res.name}</h4>
-                        <p className="text-xs text-slate-400 mb-2">{res.department}</p>
+                        <p className="text-xs text-slate-400 mb-1">{res.department}</p>
+                        {res.email && <p className="text-[11px] text-emerald-300 mb-2 truncate">{res.email}</p>}
                         <p className="text-xs text-slate-300 italic mb-4 leading-relaxed">"{res.matchReason}"</p>
                         <button onClick={() => { executeAddProf({ ...res, statusPhase: 'Lead' }); setUniHubAiResults(prev => Array.isArray(prev) ? prev.filter((_, idx) => idx !== i) : prev); }} className="mt-auto w-full text-xs font-bold bg-emerald-600 hover:bg-emerald-500 text-white px-3 py-2 rounded transition-colors flex items-center justify-center">
                           <Plus size={14} className="mr-1" /> Quick Add to CRM
@@ -2785,6 +2822,14 @@ ${signOffName}${vaultQualification || vaultInstitution ? `\n${[vaultQualificatio
                   </button>
                 )}
               </div>
+
+              <GmailOutreachBar
+                prof={selectedProf}
+                draftText={drafts[selectedProf.id] || ''}
+                onEmailChange={(email) => handleProfUpdate(selectedProf.id, 'email', email)}
+                onEmailSent={() => handleProfUpdate(selectedProf.id, 'statusPhase', 'Contacted')}
+                onFindEmail={handleFindProfEmail}
+              />
             </div>
 
             <div className="pt-4 border-t border-slate-800 flex items-center justify-between">
@@ -3172,9 +3217,10 @@ ${signOffName}${vaultQualification || vaultInstitution ? `\n${[vaultQualificatio
                 <form onSubmit={handleManualAddProf} className="space-y-4">
                   <div className="grid grid-cols-2 gap-4">
                     <div><label className="text-xs font-bold text-slate-400">Name</label><input required value={newProfForm.name || ''} onChange={e => setNewProfForm({ ...newProfForm, name: e.target.value })} className="w-full mt-1 bg-slate-950 border border-slate-700 focus:border-indigo-500 rounded p-2 text-sm outline-none" /></div>
+                    <div><label className="text-xs font-bold text-slate-400">Email (Optional)</label><input type="email" placeholder="professor@university.edu" value={newProfForm.email || ''} onChange={e => setNewProfForm({ ...newProfForm, email: e.target.value })} className="w-full mt-1 bg-slate-950 border border-slate-700 focus:border-indigo-500 rounded p-2 text-sm outline-none" /></div>
                     <div><label className="text-xs font-bold text-slate-400">University</label><input required value={newProfForm.university || ''} onChange={e => setNewProfForm({ ...newProfForm, university: e.target.value })} className="w-full mt-1 bg-slate-950 border border-slate-700 focus:border-indigo-500 rounded p-2 text-sm outline-none" /></div>
                     <div><label className="text-xs font-bold text-slate-400">Country</label><input required value={newProfForm.country || ''} onChange={e => setNewProfForm({ ...newProfForm, country: e.target.value })} className="w-full mt-1 bg-slate-950 border border-slate-700 focus:border-indigo-500 rounded p-2 text-sm outline-none" /></div>
-                    <div><label className="text-xs font-bold text-slate-400">Status</label><select value={newProfForm.statusPhase || 'Lead'} onChange={e => setNewProfForm({ ...newProfForm, statusPhase: e.target.value })} className="w-full mt-1 bg-slate-950 border border-slate-700 focus:border-indigo-500 rounded p-2 text-sm outline-none">{KANBAN_COLUMNS.map(col => <option key={col} value={col}>{col}</option>)}</select></div>
+                    <div className="col-span-2"><label className="text-xs font-bold text-slate-400">Status</label><select value={newProfForm.statusPhase || 'Lead'} onChange={e => setNewProfForm({ ...newProfForm, statusPhase: e.target.value })} className="w-full mt-1 bg-slate-950 border border-slate-700 focus:border-indigo-500 rounded p-2 text-sm outline-none">{KANBAN_COLUMNS.map(col => <option key={col} value={col}>{col}</option>)}</select></div>
                   </div>
                   <div><label className="text-xs font-bold text-slate-400">Latest Paper</label><input value={newProfForm.latestPaper || ''} onChange={e => setNewProfForm({ ...newProfForm, latestPaper: e.target.value })} className="w-full mt-1 bg-slate-950 border border-slate-700 focus:border-indigo-500 rounded p-2 text-sm outline-none" /></div>
                   <button type="submit" className="w-full bg-emerald-600 hover:bg-emerald-500 text-white font-bold py-2.5 rounded-lg mt-4 shadow-lg transition-colors">Save to CRM Pipeline</button>
@@ -3199,7 +3245,8 @@ ${signOffName}${vaultQualification || vaultInstitution ? `\n${[vaultQualificatio
                           {profAiResults.map((res, i) => (
                             <div key={i} className="bg-slate-950 border border-slate-800 p-4 rounded-lg flex flex-col hover:border-indigo-500 transition-colors">
                               <h4 className="font-bold text-slate-200">{res.name}</h4>
-                              <p className="text-xs text-slate-400 mb-2">{res.university} • {res.department}</p>
+                              <p className="text-xs text-slate-400 mb-1">{res.university} • {res.department}</p>
+                              {res.email && <p className="text-[11px] text-emerald-300 mb-2 truncate">{res.email}</p>}
                               <p className="text-xs text-slate-300 italic mb-4 leading-relaxed">"{res.matchReason}"</p>
                               <button onClick={() => { executeAddProf({ ...res, statusPhase: 'Lead' }); setProfAiResults(prev => Array.isArray(prev) ? prev.filter((_, idx) => idx !== i) : prev); }} className="mt-auto w-full text-xs font-bold bg-emerald-600 hover:bg-emerald-500 text-white px-3 py-2 rounded transition-colors flex items-center justify-center">
                                 <Plus size={14} className="mr-1" /> Quick Add to CRM

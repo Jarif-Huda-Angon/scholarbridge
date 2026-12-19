@@ -1815,6 +1815,92 @@ Return STRICTLY valid JSON:
   return res.status(200).json(resultPayload);
 }
 
+async function handleFindProfEmail(req, res) {
+  const { name, university, department = '', country = '' } = req.body || {};
+  const cleanName = String(name || '').trim();
+  const cleanUni = String(university || '').trim();
+  if (!cleanName || !cleanUni) {
+    return res.status(400).json({ error: 'INVALID_INPUT', message: 'Professor name and university are required.' });
+  }
+
+  const apiKey = process.env.GEMINI_API_KEY || process.env.GEMINI_API_SECRET_KEY;
+  if (!apiKey) {
+    return res.status(500).json({ error: 'GEMINI_API_KEY_MISSING', message: 'Gemini API key is not configured.' });
+  }
+
+  const ai = new GoogleGenAI({
+    apiKey,
+    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+  });
+
+  const searchUrl = `https://www.google.com/search?q=${encodeURIComponent(`${cleanName} ${cleanUni} ${department} official email`)}`;
+
+  const prompt = `Search the official university faculty directory or lab homepage for Professor ${cleanName} at ${cleanUni}${department ? ` (${department})` : ''}${country ? `, ${country}` : ''}.
+Find their official publicly listed academic email address.
+CRITICAL RULES:
+- Return ONLY a valid email address that actually appears on an official university/faculty web page in search results.
+- NEVER guess, fabricate, or construct an email pattern (e.g. first.last@university.edu) if it is not explicitly verified.
+- Respond STRICTLY as a single JSON object (no markdown, no explanation):
+{"email":"verified@university.edu or empty string","sourceUrl":"https://... or empty string","sourceTitle":"page title or empty string","note":"short explanation"}`;
+
+  const { response, grounded } = await generateWithFallback(ai, {
+    contents: prompt,
+    config: {
+      systemInstruction: 'You are a factual academic directory lookup API. Respond strictly with valid JSON. Never guess unverified email addresses.',
+      tools: [{ googleSearch: {} }],
+    },
+    allowUngroundedFallback: true,
+  });
+
+  const sources = extractGroundingSources(response?.interaction);
+  const rawText = String(response?.text || '').trim();
+  const match = rawText.match(/\{[\s\S]*\}/);
+  let parsed = null;
+  if (match) {
+    try {
+      parsed = JSON.parse(match[0]);
+    } catch {
+      parsed = null;
+    }
+  }
+
+  const rawEmail = String(parsed?.email || '').trim();
+  const emailValid = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(rawEmail);
+
+  // Only auto-return verified emails from grounded search so we never give a guessed/bouncing email.
+  if (grounded && emailValid) {
+    const sourceUrl =
+      (parsed?.sourceUrl && /^https?:\/\//i.test(parsed.sourceUrl.trim()) ? parsed.sourceUrl.trim() : '') ||
+      sources[0]?.uri ||
+      '';
+    const sourceTitle = String(parsed?.sourceTitle || sources[0]?.title || 'Official Directory').trim();
+    return res.status(200).json({
+      email: rawEmail,
+      verified: true,
+      grounded: true,
+      sourceUrl,
+      sourceTitle,
+      searchUrl,
+      note: String(parsed?.note || `Found on ${sourceTitle}`).trim(),
+    });
+  }
+
+  // Explicitly avoid returning ungrounded/guessed email addresses.
+  const fallbackNote = !grounded
+    ? 'Live web search is unavailable on this API tier — click Search Directory to verify the official faculty email.'
+    : 'No verified public email was confirmed automatically — click Search Directory to check the official faculty page.';
+
+  return res.status(200).json({
+    email: '',
+    verified: false,
+    grounded,
+    sourceUrl: sources[0]?.uri || '',
+    sourceTitle: sources[0]?.title || '',
+    searchUrl,
+    note: fallbackNote,
+  });
+}
+
 export default async function handler(req, res) {
   if (req.method !== 'POST') {
     return res.status(405).json({ error: 'Method Not Allowed' });
@@ -1852,6 +1938,9 @@ export default async function handler(req, res) {
     }
     if (action === 'scholarship_app_chat') {
       return await handleScholarshipAppChat(req, res, uid);
+    }
+    if (action === 'find_prof_email') {
+      return await handleFindProfEmail(req, res);
     }
 
     if (!prompt || typeof prompt !== 'string') {
