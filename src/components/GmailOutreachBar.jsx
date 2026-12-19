@@ -9,6 +9,7 @@ import {
   connectGmail,
   createGmailDraft,
   disconnectGmail,
+  getGmailConnectionSnapshot,
   initGmailAuth,
   parseDraftEmail,
   sendGmailMessage,
@@ -41,7 +42,7 @@ export default function GmailOutreachBar({
   onEmailSent,
   onFindEmail,
 }) {
-  const [gmailState, setGmailState] = useState({ connected: false, email: null });
+  const [gmailState, setGmailState] = useState(() => getGmailConnectionSnapshot());
   const [isConnecting, setIsConnecting] = useState(false);
   const [isFindingEmail, setIsFindingEmail] = useState(false);
   const [isSavingDraft, setIsSavingDraft] = useState(false);
@@ -120,12 +121,12 @@ export default function GmailOutreachBar({
     }
   };
 
-  const handleConnect = async () => {
+  const handleConnect = async (forceConsent = false) => {
     setIsConnecting(true);
     setStatusNotice(null);
     try {
-      const res = await connectGmail();
-      setGmailState({ connected: true, email: res.email });
+      const res = await connectGmail({ forceConsent });
+      setGmailState(getGmailConnectionSnapshot());
       setModalError(null);
       setStatusNotice({ type: 'success', text: `Connected Gmail (${res.email}) with Draft & Send permission.` });
     } catch (err) {
@@ -141,7 +142,7 @@ export default function GmailOutreachBar({
 
   const handleDisconnect = async () => {
     await disconnectGmail();
-    setGmailState({ connected: false, email: null });
+    setGmailState(getGmailConnectionSnapshot());
     setStatusNotice({ type: 'info', text: 'Disconnected Gmail account.' });
   };
 
@@ -313,15 +314,27 @@ export default function GmailOutreachBar({
         ) : (
           <button
             type="button"
-            onClick={handleConnect}
+            onClick={() => handleConnect(false)}
             disabled={isConnecting}
             className="px-2.5 py-1.5 rounded-md bg-white hover:bg-slate-100 text-slate-800 text-[11px] font-semibold inline-flex items-center gap-1.5 shadow-sm transition-colors disabled:opacity-60 shrink-0"
           >
             {isConnecting ? <Loader2 size={13} className="animate-spin text-slate-600" /> : <GoogleGIcon />}
-            <span>{isConnecting ? 'Connecting...' : 'Sign in with Google'}</span>
+            <span>
+              {isConnecting
+                ? 'Connecting...'
+                : gmailState.rememberedEmail
+                  ? 'Resume Gmail'
+                  : 'Sign in with Google'}
+            </span>
           </button>
         )}
       </div>
+
+      {!gmailState.connected && gmailState.rememberedEmail && (
+        <p className="text-[10px] text-slate-400 leading-snug -mt-1.5">
+          Previously connected as <strong className="text-slate-200">{gmailState.rememberedEmail}</strong>. For security, Gmail tokens reset when the page reloads — click <strong className="text-slate-200">Resume Gmail</strong> once per session (switching professors stays connected automatically).
+        </p>
+      )}
 
       {/* Recipient Email & Subject */}
       <div className="space-y-2">
@@ -501,7 +514,7 @@ export default function GmailOutreachBar({
                 <button
                   type="button"
                   disabled={isConnecting}
-                  onClick={handleConnect}
+                  onClick={() => handleConnect(true)}
                   className="inline-flex items-center gap-1 font-bold px-2.5 py-1 rounded bg-white text-slate-900 hover:bg-slate-100 transition-colors disabled:opacity-60"
                 >
                   {isConnecting ? <Loader2 size={11} className="animate-spin" /> : <GoogleGIcon />}
@@ -580,7 +593,7 @@ export default function GmailOutreachBar({
                       <button
                         type="button"
                         disabled={isConnecting}
-                        onClick={handleConnect}
+                        onClick={() => handleConnect(true)}
                         className="inline-flex items-center gap-1.5 font-bold px-3 py-1.5 rounded-md bg-white text-slate-900 hover:bg-slate-100 transition-colors disabled:opacity-60"
                       >
                         {isConnecting ? <Loader2 size={12} className="animate-spin" /> : <GoogleGIcon />}

@@ -20,6 +20,28 @@ let isSigningIn = false;
 // Strictly in-memory OAuth access token (never stored in localStorage or sessionStorage).
 let cachedAccessToken = null;
 let cachedUserEmail = null;
+let rememberedUserEmail = null;
+let authListenerBound = false;
+const stateListeners = new Set();
+
+function emitGmailState() {
+  const snapshot = getGmailConnectionSnapshot();
+  for (const cb of stateListeners) {
+    try {
+      cb(snapshot);
+    } catch {
+      // ignore listener errors
+    }
+  }
+}
+
+export function getGmailConnectionSnapshot() {
+  return {
+    connected: Boolean(cachedAccessToken),
+    email: cachedAccessToken ? cachedUserEmail : null,
+    rememberedEmail: rememberedUserEmail,
+  };
+}
 
 function getGmailAuth() {
   if (gmailAuthInstance) return gmailAuthInstance;
@@ -36,14 +58,20 @@ function getGmailAuth() {
   return gmailAuthInstance;
 }
 
-function createGoogleProvider() {
+function createGoogleProvider({ forceConsent = false, loginHint = '' } = {}) {
   const provider = new GoogleAuthProvider();
   for (const scope of GMAIL_SCOPES) {
     provider.addScope(scope);
   }
-  // Force consent screen so Google always presents the Gmail compose/send permission checkbox
-  // instead of returning a cached token missing the gmail.compose scope.
-  provider.setCustomParameters({ prompt: 'consent select_account' });
+  const params = {};
+  if (forceConsent) {
+    params.prompt = 'consent select_account';
+  } else if (loginHint) {
+    params.login_hint = loginHint;
+  } else {
+    params.prompt = 'select_account';
+  }
+  provider.setCustomParameters(params);
   return provider;
 }
 
@@ -65,29 +93,47 @@ async function verifyGrantedGmailScope(accessToken) {
 }
 
 export function initGmailAuth(onStateChange) {
-  let unsubscribe = () => {};
-  try {
-    const auth = getGmailAuth();
-    unsubscribe = onAuthStateChanged(auth, (user) => {
-      if (user && cachedAccessToken) {
-        cachedUserEmail = user.email || cachedUserEmail;
-        onStateChange?.({ connected: true, email: cachedUserEmail });
-      } else if (!isSigningIn) {
-        cachedAccessToken = null;
-        cachedUserEmail = null;
-        onStateChange?.({ connected: false, email: null });
-      }
-    });
-  } catch (err) {
-    console.error('Gmail auth initialization failed:', err);
-    onStateChange?.({ connected: false, email: null });
+  if (typeof onStateChange === 'function') {
+    stateListeners.add(onStateChange);
+    onStateChange(getGmailConnectionSnapshot());
   }
-  return unsubscribe;
+
+  if (!authListenerBound) {
+    authListenerBound = true;
+    try {
+      const auth = getGmailAuth();
+      onAuthStateChanged(auth, (user) => {
+        if (user) {
+          rememberedUserEmail = user.email || rememberedUserEmail;
+          if (cachedAccessToken) {
+            cachedUserEmail = user.email || cachedUserEmail;
+          }
+        } else if (!isSigningIn) {
+          cachedAccessToken = null;
+          cachedUserEmail = null;
+          rememberedUserEmail = null;
+        }
+        emitGmailState();
+      });
+    } catch (err) {
+      console.error('Gmail auth initialization failed:', err);
+      emitGmailState();
+    }
+  }
+
+  return () => {
+    if (typeof onStateChange === 'function') {
+      stateListeners.delete(onStateChange);
+    }
+  };
 }
 
-export async function connectGmail() {
+export async function connectGmail({ forceConsent = false } = {}) {
   const auth = getGmailAuth();
-  const provider = createGoogleProvider();
+  const provider = createGoogleProvider({
+    forceConsent,
+    loginHint: !forceConsent ? (rememberedUserEmail || auth.currentUser?.email || '') : '',
+  });
   try {
     isSigningIn = true;
     const result = await signInWithPopup(auth, provider);
@@ -99,15 +145,18 @@ export async function connectGmail() {
     if (!hasComposeScope) {
       cachedAccessToken = null;
       cachedUserEmail = null;
+      emitGmailState();
       await signOut(auth).catch(() => {});
       const err = new Error(
-        'Gmail permission was not granted. Please click Sign in with Google again and allow permission to manage drafts and send emails.'
+        'Gmail permission was not granted. Click Reconnect Gmail and check the box to allow drafts and sending emails.'
       );
       err.code = 'INSUFFICIENT_SCOPE';
       throw err;
     }
     cachedAccessToken = credential.accessToken;
     cachedUserEmail = result.user?.email || '';
+    rememberedUserEmail = cachedUserEmail || rememberedUserEmail;
+    emitGmailState();
     return { email: cachedUserEmail, accessToken: cachedAccessToken };
   } finally {
     isSigningIn = false;
@@ -117,6 +166,8 @@ export async function connectGmail() {
 export async function disconnectGmail() {
   cachedAccessToken = null;
   cachedUserEmail = null;
+  rememberedUserEmail = null;
+  emitGmailState();
   try {
     const auth = getGmailAuth();
     await signOut(auth);
