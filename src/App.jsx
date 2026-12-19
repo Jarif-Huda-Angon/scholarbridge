@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import {
   Search, BookOpen, User, CheckCircle, AlertTriangle,
   Copy, X, GraduationCap, BarChart3, LayoutDashboard,
@@ -10,9 +10,24 @@ import {
 } from 'lucide-react';
 
 // --- FIREBASE AUTHENTICATION & FIRESTORE (with local fallback) ---
-import { onAuthStateChanged, signInWithEmailAndPassword, createUserWithEmailAndPassword, signOut } from 'firebase/auth';
-import { doc, getDoc, setDoc } from 'firebase/firestore';
-import { auth, db, isFirebaseConfigured } from './firebase';
+import {
+  onAuthStateChanged,
+  signInWithEmailAndPassword,
+  createUserWithEmailAndPassword,
+  signInWithPopup,
+  GoogleAuthProvider,
+  sendEmailVerification,
+  signOut,
+} from 'firebase/auth';
+import { doc, getDoc, setDoc, serverTimestamp } from 'firebase/firestore';
+import {
+  auth,
+  db,
+  isFirebaseConfigured,
+  OperationType,
+  handleFirestoreError,
+  isPermissionDeniedError,
+} from './firebase';
 import LandingScreen from './LandingScreen';
 import ScholarshipWorkspace from './components/ScholarshipWorkspace';
 import CommandDashboard from './components/CommandDashboard';
@@ -196,6 +211,102 @@ const getLocalWorkspace = (uid) => {
   }
 };
 
+const saveLocalWorkspaceBackup = (uid, payload) => {
+  if (!uid || !payload) return;
+  try {
+    localStorage.setItem(`${LOCAL_DATA_PREFIX}${uid}`, JSON.stringify(payload));
+  } catch {
+    // Ignore localStorage quota errors during backup mirror
+  }
+};
+
+const ALLOWED_VAULT_KEYS = [
+  'fullName', 'nationality', 'residenceCountry', 'currentStudyCountry',
+  'highestQualification', 'currentDegreeLevel', 'academicDiscipline',
+  'currentInstitution', 'graduationYear', 'cgpa', 'targetDegree',
+  'englishTestType', 'englishScore', 'standardizedTestType', 'standardizedScore',
+  'preferredDestinations', 'fundingPreference', 'ongoingResearch',
+  'cvText', 'sopText', 'proposalText', 'googleScholar', 'github', 'customLinks',
+];
+
+const stripUndefinedDeep = (value) => {
+  if (value === undefined) return null;
+  if (value === null || typeof value !== 'object') return value;
+  if (Array.isArray(value)) {
+    return value.map((item) => (item === undefined ? null : stripUndefinedDeep(item)));
+  }
+  const proto = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null) {
+    // Preserve Firestore FieldValue sentinels such as serverTimestamp()
+    return value;
+  }
+  const cleaned = {};
+  for (const [key, val] of Object.entries(value)) {
+    if (val !== undefined) {
+      cleaned[key] = stripUndefinedDeep(val);
+    }
+  }
+  return cleaned;
+};
+
+const sanitizeVaultForFirestore = (rawVault = {}) => {
+  const safe = {};
+  for (const key of ALLOWED_VAULT_KEYS) {
+    if (key === 'customLinks') {
+      safe.customLinks = Array.isArray(rawVault?.customLinks)
+        ? rawVault.customLinks.slice(0, 30).map((item) => stripUndefinedDeep(item))
+        : [];
+    } else {
+      safe[key] = rawVault?.[key] !== undefined && rawVault?.[key] !== null ? String(rawVault[key]) : '';
+    }
+  }
+  return safe;
+};
+
+const hasMeaningfulWorkspaceData = (data) => {
+  if (!data || typeof data !== 'object') return false;
+  const v = data.vaultData || {};
+  const hasVaultContent = Object.entries(v).some(([key, val]) => {
+    if (key === 'preferredDestinations') return false;
+    if (Array.isArray(val)) return val.length > 0;
+    return String(val || '').trim().length > 0;
+  });
+  if (hasVaultContent) return true;
+  if (data.drafts && typeof data.drafts === 'object' && Object.keys(data.drafts).length > 0) return true;
+  if (Array.isArray(data.professors) && data.professors.some((p) => p?.id && p.id !== 'p1')) return true;
+  if (Array.isArray(data.targetUniversities) && data.targetUniversities.some((u) => u?.id && u.id !== 'u1')) return true;
+  if (Array.isArray(data.targetCountries) && data.targetCountries.some((c) => c?.id && c.id !== 'c1')) return true;
+  if (Array.isArray(data.scholarships) && data.scholarships.some((s) => s?.id && s.id !== 's1')) return true;
+  return false;
+};
+
+const findLocalWorkspaceForMigration = (userEmail = '', uid = '') => {
+  try {
+    const candidateUids = new Set();
+    if (uid) candidateUids.add(uid);
+    const normalizedEmail = String(userEmail || '').trim().toLowerCase();
+    if (normalizedEmail) {
+      const localUsers = getLocalUsers();
+      if (localUsers?.[normalizedEmail]?.uid) {
+        candidateUids.add(localUsers[normalizedEmail].uid);
+      }
+      candidateUids.add(`local_${normalizedEmail.replace(/[^a-z0-9]/g, '_')}`);
+    }
+    let best = null;
+    for (const candidateUid of candidateUids) {
+      const ws = getLocalWorkspace(candidateUid);
+      if (ws && hasMeaningfulWorkspaceData(ws)) {
+        if (!best || (ws.lastSync || 0) >= (best.lastSync || 0)) {
+          best = ws;
+        }
+      }
+    }
+    return best;
+  } catch {
+    return null;
+  }
+};
+
 const buildNewProf = (profData) => {
   const now = Date.now();
   return {
@@ -337,6 +448,43 @@ const AuthScreen = ({ initialSignUp = false, onBackToLanding, onLocalAuthSuccess
   const [password, setPassword] = useState('');
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
+  const [googleLoading, setGoogleLoading] = useState(false);
+
+  const mapAuthError = (err) => {
+    const code = err?.code || '';
+    const host = typeof window !== 'undefined' ? window.location.hostname : '';
+    if (code === 'auth/unauthorized-domain') {
+      return `This domain (${host || 'current site'}) isn't authorized for sign-in yet. Add it under Firebase Console → Authentication → Settings → Authorized domains.`;
+    }
+    if (code === 'auth/operation-not-allowed') {
+      return 'Email/password sign-in is not enabled in Firebase Authentication yet. Use "Continue with Google" below, or enable Email/Password in Firebase Console.';
+    }
+    if (code === 'auth/popup-blocked') {
+      return 'Google sign-in popup was blocked by your browser. Allow pop-ups for this site and try again.';
+    }
+    if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+      return 'Google sign-in window was closed before completing.';
+    }
+    return (err?.message || 'Authentication failed.').replace('Firebase: ', '');
+  };
+
+  const handleGoogleSignIn = async () => {
+    if (!isFirebaseConfigured || !auth) {
+      setError('Cloud authentication is not configured.');
+      return;
+    }
+    setError('');
+    setGoogleLoading(true);
+    try {
+      const provider = new GoogleAuthProvider();
+      provider.setCustomParameters({ prompt: 'select_account' });
+      await signInWithPopup(auth, provider);
+    } catch (err) {
+      setError(mapAuthError(err));
+    } finally {
+      setGoogleLoading(false);
+    }
+  };
 
   const handleAuth = async (e) => {
     e.preventDefault();
@@ -346,12 +494,8 @@ const AuthScreen = ({ initialSignUp = false, onBackToLanding, onLocalAuthSuccess
       if (isFirebaseConfigured && auth) {
         if (isSignUp) {
           const userCredential = await createUserWithEmailAndPassword(auth, email, password);
-          if (db && userCredential?.user?.uid) {
-            await setDoc(doc(db, "users", userCredential.user.uid), {
-              email: userCredential.user.email || email.trim(),
-              tier: 'free',
-              drafts_used_this_week: 0,
-            }, { merge: true });
+          if (userCredential?.user && !userCredential.user.emailVerified) {
+            sendEmailVerification(userCredential.user).catch(() => {});
           }
         } else {
           await signInWithEmailAndPassword(auth, email, password);
@@ -363,7 +507,7 @@ const AuthScreen = ({ initialSignUp = false, onBackToLanding, onLocalAuthSuccess
           if (users[normalizedEmail]) {
             throw new Error('An account with this email already exists.');
           }
-          const newUser = { uid: `local_${Date.now()}`, email: normalizedEmail, password };
+          const newUser = { uid: `local_${normalizedEmail.replace(/[^a-z0-9]/g, '_')}`, email: normalizedEmail, password };
           users[normalizedEmail] = newUser;
           localStorage.setItem(LOCAL_USERS_KEY, JSON.stringify(users));
           const sessionUser = { uid: newUser.uid, email: newUser.email };
@@ -386,7 +530,7 @@ const AuthScreen = ({ initialSignUp = false, onBackToLanding, onLocalAuthSuccess
         }
       }
     } catch (err) {
-      setError((err.message || 'Authentication failed.').replace('Firebase: ', ''));
+      setError(mapAuthError(err));
     } finally {
       setLoading(false);
     }
@@ -420,13 +564,42 @@ const AuthScreen = ({ initialSignUp = false, onBackToLanding, onLocalAuthSuccess
         <h2 className="text-3xl font-bold text-white mb-2 mt-2">
           {isSignUp ? 'Create account' : 'Welcome back'}
         </h2>
-        <p className="text-slate-400 text-sm mb-8">
-          {isSignUp ? 'Sign up to build your academic pipeline.' : 'Enter your details to access your workspace.'}
+        <p className="text-slate-400 text-sm mb-6">
+          {isSignUp ? 'Sign up to save your academic pipeline in the cloud.' : 'Sign in to sync your workspace across every device.'}
         </p>
 
-        {error && <div className="bg-rose-500/10 border border-rose-500/50 text-rose-400 text-xs p-3 rounded-lg mb-6">{error}</div>}
+        {error && <div className="bg-rose-500/10 border border-rose-500/50 text-rose-400 text-xs p-3 rounded-lg mb-5 leading-relaxed">{error}</div>}
 
-        <form onSubmit={handleAuth} className="space-y-5">
+        {isFirebaseConfigured && (
+          <>
+            <button
+              type="button"
+              onClick={handleGoogleSignIn}
+              disabled={googleLoading || loading}
+              className="w-full bg-white hover:bg-slate-100 text-slate-900 font-semibold py-3 px-4 rounded-xl transition-colors flex items-center justify-center gap-3 text-sm shadow-sm disabled:opacity-60"
+            >
+              {googleLoading ? (
+                <Loader2 size={18} className="animate-spin text-slate-700" />
+              ) : (
+                <svg className="w-5 h-5 shrink-0" viewBox="0 0 24 24" aria-hidden="true">
+                  <path fill="#4285F4" d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-9.17z" />
+                  <path fill="#34A853" d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.88-3.05c-1.08.72-2.45 1.16-4.05 1.16-3.12 0-5.77-2.11-6.72-4.96H1.29v3.14C3.26 21.3 7.31 24 12 24z" />
+                  <path fill="#FBBC05" d="M5.28 14.24c-.24-.72-.38-1.49-.38-2.24s.14-1.52.38-2.24V6.62H1.29C.47 8.24 0 10.06 0 12s.47 3.76 1.29 5.38l3.99-3.14z" />
+                  <path fill="#EA4335" d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.31 0 3.26 2.7 1.29 6.62l3.99 3.14c.95-2.85 3.6-4.96 6.72-4.96z" />
+                </svg>
+              )}
+              <span>Continue with Google</span>
+            </button>
+
+            <div className="flex items-center gap-3 my-5">
+              <div className="flex-1 h-px bg-slate-800" />
+              <span className="text-[11px] uppercase tracking-wider text-slate-500 font-semibold">or email</span>
+              <div className="flex-1 h-px bg-slate-800" />
+            </div>
+          </>
+        )}
+
+        <form onSubmit={handleAuth} className="space-y-4">
           <div>
             <label className="text-xs font-bold text-slate-300 mb-1.5 block">Email Address</label>
             <div className="relative">
@@ -451,7 +624,7 @@ const AuthScreen = ({ initialSignUp = false, onBackToLanding, onLocalAuthSuccess
             </div>
           </div>
 
-          <button type="submit" disabled={loading} className="w-full bg-[#A855F7] hover:bg-[#9333EA] text-white font-bold py-3.5 rounded-xl mt-2 transition-colors flex justify-center items-center">
+          <button type="submit" disabled={loading || googleLoading} className="w-full bg-[#A855F7] hover:bg-[#9333EA] text-white font-bold py-3.5 rounded-xl mt-2 transition-colors flex justify-center items-center disabled:opacity-60">
             {loading ? <Loader2 size={18} className="animate-spin" /> : (isSignUp ? 'Create Account' : 'Sign In')}
           </button>
         </form>
@@ -555,7 +728,13 @@ export default function App() {
   const [draftTargetDetail, setDraftTargetDetail] = useState('');
   const [showDraftGoalMenu, setShowDraftGoalMenu] = useState(false);
   const [copyNotice, setCopyNotice] = useState('');
-  const [syncState, setSyncState] = useState('saved');
+  const [syncState, setSyncState] = useState(() => (isFirebaseConfigured ? 'loading' : 'saved'));
+  const [isWorkspaceLoaded, setIsWorkspaceLoaded] = useState(() => !isFirebaseConfigured);
+  const [loadError, setLoadError] = useState('');
+  const [verificationNotice, setVerificationNotice] = useState('');
+  const [isEmailVerified, setIsEmailVerified] = useState(true);
+  const loadedUidRef = useRef(isFirebaseConfigured ? null : getStoredLocalUser()?.uid || null);
+  const cloudDocExistsRef = useRef(false);
   const [vaultSaveNotice, setVaultSaveNotice] = useState(null);
   const [lastSyncedAt, setLastSyncedAt] = useState(() => {
     if (isFirebaseConfigured) return null;
@@ -582,59 +761,222 @@ export default function App() {
   // CLOUD SYNC LOGIC (Firestore)
   // ==========================================
 
-  const loadWorkspaceData = async (uid, userEmail = '') => {
+  const buildFirestorePayload = useCallback((workspace, userEmail, isCreate, syncTimestamp) => {
+    const cleanPayload = stripUndefinedDeep({
+      email: String(userEmail || '').slice(0, 254),
+      professors: Array.isArray(workspace.professors) ? workspace.professors.slice(0, 500) : [],
+      targetUniversities: Array.isArray(workspace.targetUniversities) ? workspace.targetUniversities.slice(0, 500) : [],
+      targetCountries: Array.isArray(workspace.targetCountries) ? workspace.targetCountries.slice(0, 200) : [],
+      scholarships: Array.isArray(workspace.scholarships) ? workspace.scholarships.slice(0, 500) : [],
+      vaultData: sanitizeVaultForFirestore(workspace.vaultData),
+      drafts: workspace.drafts && typeof workspace.drafts === 'object' ? workspace.drafts : {},
+      lastSync: syncTimestamp,
+      updatedAt: serverTimestamp(),
+    });
+    if (isCreate) {
+      cleanPayload.tier = 'free';
+      cleanPayload.drafts_used_this_week = 0;
+      cleanPayload.createdAt = serverTimestamp();
+    }
+    return cleanPayload;
+  }, []);
+
+  const checkPayloadSizeOk = (workspace) => {
+    try {
+      const approxBytes = new Blob([JSON.stringify(workspace)]).size;
+      return approxBytes <= 900 * 1024;
+    } catch {
+      return true;
+    }
+  };
+
+  const writeWorkspaceToCloud = useCallback(async (uid, userEmail, workspace, syncTimestamp) => {
+    const pathForWrite = `users/${uid}`;
+    if (!checkPayloadSizeOk(workspace)) {
+      throw new Error('Your workspace data exceeds the 900 KB cloud limit. Please shorten very long pasted CV/SOP text.');
+    }
+    const isCreate = !cloudDocExistsRef.current;
+    const firestorePayload = buildFirestorePayload(workspace, userEmail, isCreate, syncTimestamp);
+    try {
+      await setDoc(doc(db, 'users', uid), firestorePayload, { merge: true });
+      cloudDocExistsRef.current = true;
+    } catch (error) {
+      if (isPermissionDeniedError(error)) {
+        handleFirestoreError(error, OperationType.WRITE, pathForWrite);
+      }
+      throw error;
+    }
+  }, [buildFirestorePayload]);
+
+  const loadWorkspaceData = useCallback(async (uid, userEmail = '', firebaseUser = null) => {
+    setLoadError('');
+    setIsWorkspaceLoaded(false);
+    loadedUidRef.current = null;
+
     if (isFirebaseConfigured && db) {
+      setSyncState('loading');
+      const verified = Boolean(firebaseUser?.emailVerified ?? auth?.currentUser?.emailVerified);
+      setIsEmailVerified(verified);
+
+      const pathForGet = `users/${uid}`;
       try {
-        const docRef = doc(db, "users", uid);
+        const docRef = doc(db, 'users', uid);
         const docSnap = await getDoc(docRef);
+        const localMigration = findLocalWorkspaceForMigration(userEmail, uid);
 
         if (docSnap.exists()) {
+          cloudDocExistsRef.current = true;
           const data = docSnap.data();
-          const missingAccountFields = {};
-          if (!data.tier) missingAccountFields.tier = 'free';
-          if (data.drafts_used_this_week === undefined) missingAccountFields.drafts_used_this_week = 0;
-          if (userEmail && !data.email) missingAccountFields.email = userEmail;
-          if (Object.keys(missingAccountFields).length > 0) {
-            await setDoc(docRef, missingAccountFields, { merge: true });
+          const cloudHasData = hasMeaningfulWorkspaceData(data);
+          const source = (!cloudHasData && localMigration) ? localMigration : data;
+          const shouldMigrateLocal = Boolean(!cloudHasData && localMigration);
+
+          const nextProfs = Array.isArray(source.professors) ? source.professors : initialProfessors;
+          const nextUnis = Array.isArray(source.targetUniversities) ? source.targetUniversities : initialUniversities;
+          const nextCountries = Array.isArray(source.targetCountries) ? source.targetCountries : initialCountries;
+          const nextScholarships = (Array.isArray(source.scholarships) ? source.scholarships : initialScholarships).map(normalizeScholarshipRecord);
+          const nextDrafts = source.drafts && typeof source.drafts === 'object' ? source.drafts : {};
+          const nextVault = hydrateVaultData(source.vaultData);
+          const nextLastSync = source.lastSync || Date.now();
+
+          setProfessors(nextProfs);
+          setTargetUniversities(nextUnis);
+          setTargetCountries(nextCountries);
+          setScholarships(nextScholarships);
+          setDrafts(nextDrafts);
+          setVaultData(nextVault);
+          setLastSyncedAt(nextLastSync);
+
+          saveLocalWorkspaceBackup(uid, {
+            professors: nextProfs,
+            targetUniversities: nextUnis,
+            targetCountries: nextCountries,
+            scholarships: nextScholarships,
+            vaultData: nextVault,
+            drafts: nextDrafts,
+            lastSync: nextLastSync,
+          });
+
+          loadedUidRef.current = uid;
+          setIsWorkspaceLoaded(true);
+
+          if (!verified) {
+            setSyncState('verify');
+            return;
           }
 
-          setProfessors(data.professors || initialProfessors);
-          setTargetUniversities(data.targetUniversities || initialUniversities);
-          setTargetCountries(data.targetCountries || initialCountries);
-          setScholarships((data.scholarships || initialScholarships).map(normalizeScholarshipRecord));
-          setDrafts(data.drafts || {});
-          if (data.vaultData) setVaultData(hydrateVaultData(data.vaultData));
-          if (data.lastSync) setLastSyncedAt(data.lastSync);
+          if (shouldMigrateLocal) {
+            const syncTs = Date.now();
+            await writeWorkspaceToCloud(uid, userEmail, {
+              professors: nextProfs,
+              targetUniversities: nextUnis,
+              targetCountries: nextCountries,
+              scholarships: nextScholarships,
+              vaultData: nextVault,
+              drafts: nextDrafts,
+              lastSync: syncTs,
+            }, syncTs);
+            setLastSyncedAt(syncTs);
+          }
+
           setSyncState('saved');
           return;
         }
 
-        await setDoc(docRef, {
-          email: userEmail || '',
-          tier: 'free',
-          drafts_used_this_week: 0,
-        }, { merge: true });
-      } catch (error) {
-        console.error("Error loading data from cloud:", error);
-      }
-    } else {
-      try {
-        const raw = localStorage.getItem(`${LOCAL_DATA_PREFIX}${uid}`);
-        if (raw) {
-          const data = JSON.parse(raw);
-          setProfessors(data.professors || initialProfessors);
-          setTargetUniversities(data.targetUniversities || initialUniversities);
-          setTargetCountries(data.targetCountries || initialCountries);
-          setScholarships((data.scholarships || initialScholarships).map(normalizeScholarshipRecord));
-          setDrafts(data.drafts || {});
-          if (data.vaultData) setVaultData(hydrateVaultData(data.vaultData));
-          if (data.lastSync) setLastSyncedAt(data.lastSync);
-          setSyncState('saved');
+        // First-time cloud workspace: auto-migrate any matching local browser data!
+        cloudDocExistsRef.current = false;
+        const source = localMigration || {};
+        const nextProfs = Array.isArray(source.professors) ? source.professors : initialProfessors;
+        const nextUnis = Array.isArray(source.targetUniversities) ? source.targetUniversities : initialUniversities;
+        const nextCountries = Array.isArray(source.targetCountries) ? source.targetCountries : initialCountries;
+        const nextScholarships = (Array.isArray(source.scholarships) ? source.scholarships : initialScholarships).map(normalizeScholarshipRecord);
+        const nextDrafts = source.drafts && typeof source.drafts === 'object' ? source.drafts : {};
+        const nextVault = hydrateVaultData(source.vaultData);
+        const syncTs = Date.now();
+
+        setProfessors(nextProfs);
+        setTargetUniversities(nextUnis);
+        setTargetCountries(nextCountries);
+        setScholarships(nextScholarships);
+        setDrafts(nextDrafts);
+        setVaultData(nextVault);
+        setLastSyncedAt(syncTs);
+
+        saveLocalWorkspaceBackup(uid, {
+          professors: nextProfs,
+          targetUniversities: nextUnis,
+          targetCountries: nextCountries,
+          scholarships: nextScholarships,
+          vaultData: nextVault,
+          drafts: nextDrafts,
+          lastSync: syncTs,
+        });
+
+        loadedUidRef.current = uid;
+        setIsWorkspaceLoaded(true);
+
+        if (!verified) {
+          setSyncState('verify');
           return;
         }
+
+        await writeWorkspaceToCloud(uid, userEmail, {
+          professors: nextProfs,
+          targetUniversities: nextUnis,
+          targetCountries: nextCountries,
+          scholarships: nextScholarships,
+          vaultData: nextVault,
+          drafts: nextDrafts,
+          lastSync: syncTs,
+        }, syncTs);
+        setLastSyncedAt(syncTs);
+        setSyncState('saved');
       } catch (error) {
-        console.error("Error loading local data:", error);
+        if (isPermissionDeniedError(error)) {
+          try {
+            handleFirestoreError(error, OperationType.GET, pathForGet);
+          } catch {
+            // Structured error already logged for diagnostics
+          }
+        } else {
+          console.error('Error loading data from cloud:', error);
+        }
+        // IMPORTANT: Keep isWorkspaceLoaded = false so auto-save never overwrites cloud data on a failed read!
+        const fallback = findLocalWorkspaceForMigration(userEmail, uid);
+        if (fallback) {
+          setProfessors(Array.isArray(fallback.professors) ? fallback.professors : initialProfessors);
+          setTargetUniversities(Array.isArray(fallback.targetUniversities) ? fallback.targetUniversities : initialUniversities);
+          setTargetCountries(Array.isArray(fallback.targetCountries) ? fallback.targetCountries : initialCountries);
+          setScholarships((Array.isArray(fallback.scholarships) ? fallback.scholarships : initialScholarships).map(normalizeScholarshipRecord));
+          setDrafts(fallback.drafts || {});
+          setVaultData(hydrateVaultData(fallback.vaultData));
+          if (fallback.lastSync) setLastSyncedAt(fallback.lastSync);
+        }
+        setLoadError('Could not load your cloud workspace right now. Auto-save is paused to protect your saved data — click Retry Sync.');
+        setSyncState('error');
       }
+      return;
+    }
+
+    // Local-only fallback mode
+    try {
+      const raw = localStorage.getItem(`${LOCAL_DATA_PREFIX}${uid}`);
+      if (raw) {
+        const data = JSON.parse(raw);
+        setProfessors(data.professors || initialProfessors);
+        setTargetUniversities(data.targetUniversities || initialUniversities);
+        setTargetCountries(data.targetCountries || initialCountries);
+        setScholarships((data.scholarships || initialScholarships).map(normalizeScholarshipRecord));
+        setDrafts(data.drafts || {});
+        setVaultData(hydrateVaultData(data.vaultData));
+        if (data.lastSync) setLastSyncedAt(data.lastSync);
+        loadedUidRef.current = uid;
+        setIsWorkspaceLoaded(true);
+        setSyncState('saved');
+        return;
+      }
+    } catch (error) {
+      console.error('Error loading local data:', error);
     }
 
     setProfessors(initialProfessors);
@@ -642,8 +984,11 @@ export default function App() {
     setTargetCountries(initialCountries);
     setScholarships(initialScholarships);
     setDrafts({});
-    setVaultData({ ...EMPTY_VAULT });
-  };
+    setVaultData(hydrateVaultData());
+    loadedUidRef.current = uid;
+    setIsWorkspaceLoaded(true);
+    setSyncState('saved');
+  }, [writeWorkspaceToCloud]);
 
   const showVaultSaveConfirmation = (status, message, at = Date.now()) => {
     setVaultSaveNotice({ status, message, at });
@@ -661,6 +1006,13 @@ export default function App() {
       }
       return false;
     }
+    if (!isWorkspaceLoaded || loadedUidRef.current !== currentUser.uid) {
+      if (showConfirm) {
+        showVaultSaveConfirmation('error', 'Still loading your saved cloud workspace. Please wait a second or click Retry Sync.');
+      }
+      return false;
+    }
+
     setSyncState('saving');
     const syncTimestamp = Date.now();
     const payload = {
@@ -670,27 +1022,38 @@ export default function App() {
       scholarships,
       vaultData,
       drafts,
-      lastSync: syncTimestamp
+      lastSync: syncTimestamp,
     };
 
+    // Always keep a per-user local backup mirror
+    saveLocalWorkspaceBackup(currentUser.uid, payload);
+
     if (isFirebaseConfigured && db) {
+      if (!(auth?.currentUser?.emailVerified ?? currentUser.emailVerified)) {
+        setSyncState('verify');
+        if (showConfirm) {
+          showVaultSaveConfirmation('error', 'Saved locally for now. Verify your email address to sync to the cloud.', syncTimestamp);
+        }
+        return false;
+      }
       try {
-        await setDoc(doc(db, "users", currentUser.uid), payload, { merge: true });
+        await writeWorkspaceToCloud(currentUser.uid, currentUser.email || '', payload, syncTimestamp);
         setLastSyncedAt(syncTimestamp);
+        setLoadError('');
         setSyncState('saved');
         if (showConfirm) {
           showVaultSaveConfirmation(
             'saved',
-            'Document Vault saved & synced across AI Discovery, Email Drafter, and Application Chats.',
+            'Document Vault saved to the cloud & synced across every device.',
             syncTimestamp
           );
         }
         return true;
       } catch (error) {
-        console.error("Cloud Sync Error:", error);
+        console.error('Cloud Sync Error:', error);
         setSyncState('error');
         if (showConfirm) {
-          showVaultSaveConfirmation('error', 'Could not save to cloud sync. Please check your connection and retry.', syncTimestamp);
+          showVaultSaveConfirmation('error', error?.message?.includes('900 KB') ? error.message : 'Could not save to cloud sync. Your backup is saved locally — please retry.', syncTimestamp);
         }
         return false;
       }
@@ -708,7 +1071,7 @@ export default function App() {
         }
         return true;
       } catch (error) {
-        console.error("Local Sync Error:", error);
+        console.error('Local Sync Error:', error);
         setSyncState('error');
         if (showConfirm) {
           showVaultSaveConfirmation('error', 'Could not save Document Vault (browser storage may be full).', syncTimestamp);
@@ -718,61 +1081,98 @@ export default function App() {
     }
   };
 
+  const handleResendVerification = async () => {
+    if (!auth?.currentUser) return;
+    try {
+      await sendEmailVerification(auth.currentUser);
+      setVerificationNotice('Verification email sent! Check your inbox and spam folder, then click "I\'ve Verified".');
+    } catch (err) {
+      setVerificationNotice(err?.message?.replace('Firebase: ', '') || 'Could not send verification email right now.');
+    }
+  };
+
+  const handleRefreshVerification = async () => {
+    if (!auth?.currentUser) return;
+    try {
+      await auth.currentUser.reload();
+      const verified = Boolean(auth.currentUser.emailVerified);
+      setIsEmailVerified(verified);
+      if (verified) {
+        await auth.currentUser.getIdToken(true);
+        setVerificationNotice('');
+        await persistWorkspaceNow({ showConfirm: true });
+      } else {
+        setVerificationNotice('Your email is not verified yet. Open the link in your inbox, then try again.');
+      }
+    } catch (err) {
+      setVerificationNotice(err?.message?.replace('Firebase: ', '') || 'Could not check verification status.');
+    }
+  };
+
   // 1. Listen for Auth & Load Data
   useEffect(() => {
     if (isFirebaseConfigured && auth) {
       const unsubscribe = onAuthStateChanged(auth, (user) => {
         setCurrentUser(user);
         if (user) {
-          loadWorkspaceData(user.uid, user.email || '');
+          setIsEmailVerified(Boolean(user.emailVerified));
+          loadWorkspaceData(user.uid, user.email || '', user);
+        } else {
+          loadedUidRef.current = null;
+          cloudDocExistsRef.current = false;
+          setIsWorkspaceLoaded(false);
+          setLoadError('');
+          setVerificationNotice('');
         }
         setIsAuthLoading(false);
       });
       return () => unsubscribe();
     }
-  }, []);
+  }, [loadWorkspaceData]);
 
-  // 2. Auto-Save to Cloud / Local Storage (Debounced)
+  // 2. Auto-Save to Cloud / Local Storage (Debounced & Guarded against pre-load overwrites)
   useEffect(() => {
-    if (currentUser && !isAuthLoading) {
-      const syncData = async () => {
-        setSyncState('saving');
-        const syncTimestamp = Date.now();
-        const payload = {
-          professors,
-          targetUniversities,
-          targetCountries,
-          scholarships,
-          vaultData,
-          drafts,
-          lastSync: syncTimestamp
-        };
+    if (!currentUser || isAuthLoading || !isWorkspaceLoaded || loadedUidRef.current !== currentUser.uid) {
+      return;
+    }
 
-        if (isFirebaseConfigured && db) {
-          try {
-            await setDoc(doc(db, "users", currentUser.uid), payload, { merge: true });
-            setLastSyncedAt(syncTimestamp);
-            setSyncState('saved');
-          } catch (error) {
-            console.error("Cloud Sync Error:", error);
-            setSyncState('error');
-          }
-        } else {
-          try {
-            localStorage.setItem(`${LOCAL_DATA_PREFIX}${currentUser.uid}`, JSON.stringify(payload));
-            setLastSyncedAt(syncTimestamp);
-            setSyncState('saved');
-          } catch (error) {
-            console.error("Local Sync Error:", error);
-            setSyncState('error');
-          }
-        }
+    const timeoutId = setTimeout(async () => {
+      const syncTimestamp = Date.now();
+      const payload = {
+        professors,
+        targetUniversities,
+        targetCountries,
+        scholarships,
+        vaultData,
+        drafts,
+        lastSync: syncTimestamp,
       };
 
-      const timeoutId = setTimeout(syncData, 1000);
-      return () => clearTimeout(timeoutId);
-    }
-  }, [professors, targetUniversities, targetCountries, scholarships, vaultData, drafts, currentUser, isAuthLoading]);
+      saveLocalWorkspaceBackup(currentUser.uid, payload);
+
+      if (isFirebaseConfigured && db) {
+        if (!(auth?.currentUser?.emailVerified ?? currentUser.emailVerified)) {
+          setSyncState('verify');
+          return;
+        }
+        setSyncState('saving');
+        try {
+          await writeWorkspaceToCloud(currentUser.uid, currentUser.email || '', payload, syncTimestamp);
+          setLastSyncedAt(syncTimestamp);
+          setLoadError('');
+          setSyncState('saved');
+        } catch (error) {
+          console.error('Cloud Sync Error:', error);
+          setSyncState('error');
+        }
+      } else {
+        setLastSyncedAt(syncTimestamp);
+        setSyncState('saved');
+      }
+    }, 1200);
+
+    return () => clearTimeout(timeoutId);
+  }, [professors, targetUniversities, targetCountries, scholarships, vaultData, drafts, currentUser, isAuthLoading, isWorkspaceLoaded, writeWorkspaceToCloud]);
 
 
   // ==========================================
@@ -799,16 +1199,22 @@ export default function App() {
         onBackToLanding={() => setAuthView('landing')}
         onLocalAuthSuccess={(user) => {
           setCurrentUser(user);
-          loadWorkspaceData(user.uid);
+          loadWorkspaceData(user.uid, user.email || '');
         }}
       />
     );
   }
 
   const handleLogout = () => {
+    // Disarm auto-save BEFORE clearing workspace state so logout can never wipe saved data
+    loadedUidRef.current = null;
+    cloudDocExistsRef.current = false;
+    setIsWorkspaceLoaded(false);
+    setLoadError('');
+    setVerificationNotice('');
     setAuthView('landing');
     setActiveTab('dashboard');
-    setVaultData({ ...EMPTY_VAULT });
+    setVaultData(hydrateVaultData());
     setProfAiResults(null);
     setUniHubAiResults(null);
     setScholarshipDiscoveryState(null);
@@ -2655,8 +3061,18 @@ ${signOffName}${vaultQualification || vaultInstitution ? `\n${[vaultQualificatio
             </div>
             <div className="overflow-hidden">
               <p className="text-xs font-bold text-slate-200 truncate w-32">{currentUser.email}</p>
-              <p className={`text-[10px] font-bold ${syncState === 'error' ? 'text-rose-400' : syncState === 'saving' ? 'text-amber-400' : 'text-emerald-500'}`}>
-                {syncState === 'saving' ? 'Syncing...' : syncState === 'error' ? 'Sync Error' : isFirebaseConfigured ? 'Cloud Sync Active' : 'Local Workspace Saved'}
+              <p className={`text-[10px] font-bold ${syncState === 'error' ? 'text-rose-400' : syncState === 'saving' || syncState === 'loading' ? 'text-amber-400' : syncState === 'verify' ? 'text-amber-300' : 'text-emerald-500'}`}>
+                {syncState === 'loading'
+                  ? 'Loading Cloud...'
+                  : syncState === 'saving'
+                    ? 'Syncing...'
+                    : syncState === 'error'
+                      ? 'Sync Error'
+                      : syncState === 'verify'
+                        ? 'Verify Email to Sync'
+                        : isFirebaseConfigured
+                          ? 'Cloud Sync Active'
+                          : 'Local Workspace Saved'}
               </p>
             </div>
           </div>
@@ -2669,6 +3085,48 @@ ${signOffName}${vaultQualification || vaultInstitution ? `\n${[vaultQualificatio
       {/* Main Content Area */}
       <main className="flex-1 md:ml-64 p-4 md:p-8 mt-16 md:mt-0 overflow-y-auto min-w-0">
         <div className="mx-auto max-w-7xl">
+          {isFirebaseConfigured && !isEmailVerified && (
+            <div className="mb-4 bg-amber-500/10 border border-amber-500/30 rounded-xl px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="text-xs text-amber-200 leading-relaxed">
+                <strong className="text-amber-100">Verify your email to enable cloud sync.</strong> Your changes are backed up locally right now, and will sync across devices once verified.
+                {verificationNotice && <p className="mt-1 text-amber-300">{verificationNotice}</p>}
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={handleResendVerification}
+                  className="px-3 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/30 text-amber-100 text-xs font-semibold transition-colors"
+                >
+                  Send Email
+                </button>
+                <button
+                  type="button"
+                  onClick={handleRefreshVerification}
+                  className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-100 text-xs font-semibold transition-colors"
+                >
+                  I&apos;ve Verified
+                </button>
+              </div>
+            </div>
+          )}
+
+          {loadError && (
+            <div className="mb-4 bg-rose-500/10 border border-rose-500/40 rounded-xl px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="flex items-start gap-2.5 text-xs text-rose-200 leading-relaxed">
+                <AlertTriangle size={16} className="text-rose-400 shrink-0 mt-0.5" />
+                <span>{loadError}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => loadWorkspaceData(currentUser.uid, currentUser.email || '', currentUser)}
+                className="px-3 py-1.5 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 border border-rose-400/40 text-rose-100 text-xs font-semibold shrink-0 flex items-center gap-1.5 transition-colors"
+              >
+                <RefreshCw size={13} />
+                Retry Sync
+              </button>
+            </div>
+          )}
+
           {activeTab === 'dashboard' && renderDashboard()}
           {activeTab === 'outreach' && renderKanban()}
           {activeTab === 'scholarships' && (

@@ -7,7 +7,6 @@ import {
   signOut,
 } from 'firebase/auth';
 import firebaseAppletConfig from '../firebase-applet-config.json';
-import { app as primaryApp } from './firebase';
 
 // Least-privilege scope: allows creating Gmail drafts and sending outreach emails
 // without granting inbox read or permanent delete access.
@@ -46,13 +45,10 @@ export function getGmailConnectionSnapshot() {
 function getGmailAuth() {
   if (gmailAuthInstance) return gmailAuthInstance;
 
-  let targetApp = null;
-  if (primaryApp && primaryApp.options?.projectId === firebaseAppletConfig.projectId) {
-    targetApp = primaryApp;
-  } else {
-    const existing = getApps().find((a) => a.name === GMAIL_APP_NAME);
-    targetApp = existing || initializeApp(firebaseAppletConfig, GMAIL_APP_NAME);
-  }
+  // Always use an isolated named Firebase app so connecting or disconnecting
+  // a Gmail sender account never swaps or logs out the main ScholarBridge session.
+  const existing = getApps().find((a) => a.name === GMAIL_APP_NAME);
+  const targetApp = existing || initializeApp(firebaseAppletConfig, GMAIL_APP_NAME);
 
   gmailAuthInstance = getAuth(targetApp);
   return gmailAuthInstance;

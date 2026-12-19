@@ -1,0 +1,168 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isOptionalString(data, key, maxLen) {
+      return !(key in data) || (data[key] is string && data[key].size() <= maxLen);
+    }
+
+    function isOptionalNumber(data, key, minVal) {
+      return !(key in data) || (data[key] is number && data[key] >= minVal);
+    }
+
+    function isOptionalBoundedList(data, key, maxSize) {
+      return !(key in data) || (
+        data[key] is list &&
+        data[key].size() <= maxSize &&
+        (data[key].size() == 0 || data[key][0] is map)
+      );
+    }
+
+    function isValidVaultData(data) {
+      return !('vaultData' in data) || (
+        data.vaultData is map &&
+        data.vaultData.keys().size() <= 40 &&
+        data.vaultData.keys().hasOnly([
+          'fullName', 'nationality', 'residenceCountry', 'currentStudyCountry',
+          'highestQualification', 'currentDegreeLevel', 'academicDiscipline',
+          'currentInstitution', 'graduationYear', 'cgpa', 'targetDegree',
+          'englishTestType', 'englishScore', 'standardizedTestType', 'standardizedScore',
+          'preferredDestinations', 'fundingPreference', 'ongoingResearch',
+          'cvText', 'sopText', 'proposalText', 'googleScholar', 'github', 'customLinks'
+        ]) &&
+        isOptionalString(data.vaultData, 'fullName', 200) &&
+        isOptionalString(data.vaultData, 'nationality', 120) &&
+        isOptionalString(data.vaultData, 'residenceCountry', 120) &&
+        isOptionalString(data.vaultData, 'currentStudyCountry', 120) &&
+        isOptionalString(data.vaultData, 'highestQualification', 200) &&
+        isOptionalString(data.vaultData, 'currentDegreeLevel', 80) &&
+        isOptionalString(data.vaultData, 'academicDiscipline', 200) &&
+        isOptionalString(data.vaultData, 'currentInstitution', 300) &&
+        isOptionalString(data.vaultData, 'graduationYear', 40) &&
+        isOptionalString(data.vaultData, 'cgpa', 60) &&
+        isOptionalString(data.vaultData, 'targetDegree', 120) &&
+        isOptionalString(data.vaultData, 'englishTestType', 80) &&
+        isOptionalString(data.vaultData, 'englishScore', 80) &&
+        isOptionalString(data.vaultData, 'standardizedTestType', 80) &&
+        isOptionalString(data.vaultData, 'standardizedScore', 80) &&
+        isOptionalString(data.vaultData, 'preferredDestinations', 1000) &&
+        isOptionalString(data.vaultData, 'fundingPreference', 200) &&
+        isOptionalString(data.vaultData, 'ongoingResearch', 4000) &&
+        isOptionalString(data.vaultData, 'cvText', 100000) &&
+        isOptionalString(data.vaultData, 'sopText', 50000) &&
+        isOptionalString(data.vaultData, 'proposalText', 50000) &&
+        isOptionalString(data.vaultData, 'googleScholar', 500) &&
+        isOptionalString(data.vaultData, 'github', 500) &&
+        (!('customLinks' in data.vaultData) || (data.vaultData.customLinks is list && data.vaultData.customLinks.size() <= 30))
+      );
+    }
+
+    function isValidUserWorkspace(data) {
+      return data.keys().hasOnly([
+        'email', 'tier', 'drafts_used_this_week',
+        'professors', 'targetUniversities', 'targetCountries',
+        'scholarships', 'vaultData', 'drafts',
+        'lastSync', 'createdAt', 'updatedAt'
+      ]) &&
+      isOptionalString(data, 'email', 254) &&
+      (!('tier' in data) || data.tier in ['free', 'pro']) &&
+      isOptionalNumber(data, 'drafts_used_this_week', 0) &&
+      isOptionalBoundedList(data, 'professors', 500) &&
+      isOptionalBoundedList(data, 'targetUniversities', 500) &&
+      isOptionalBoundedList(data, 'targetCountries', 200) &&
+      isOptionalBoundedList(data, 'scholarships', 500) &&
+      isValidVaultData(data) &&
+      (!('drafts' in data) || (data.drafts is map && data.drafts.keys().size() <= 500)) &&
+      isOptionalNumber(data, 'lastSync', 0) &&
+      (!('createdAt' in data) || data.createdAt is timestamp) &&
+      (!('updatedAt' in data) || data.updatedAt is timestamp);
+    }
+
+    function isValidWorkspaceCreate(data) {
+      return isValidUserWorkspace(data) &&
+        data.keys().hasAll(['email', 'tier', 'drafts_used_this_week']) &&
+        data.tier == 'free' &&
+        data.drafts_used_this_week == 0 &&
+        (!('createdAt' in data) || data.createdAt == request.time) &&
+        (!('updatedAt' in data) || data.updatedAt == request.time);
+    }
+
+    function hasImmutableAccountFields() {
+      return (!('tier' in existing()) || incoming().tier == existing().tier) &&
+        (!('drafts_used_this_week' in existing()) || incoming().drafts_used_this_week == existing().drafts_used_this_week) &&
+        (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt) &&
+        (!('updatedAt' in incoming()) || incoming().updatedAt == request.time);
+    }
+
+    // ===============================================================
+    // /users/{userId} — Owner-isolated private workspace (PII protected)
+    // ===============================================================
+    match /users/{userId} {
+      // Owner-only single-document read; listing all users is strictly denied.
+      allow get: if isOwner(userId) && isValidId(userId);
+      allow list: if false;
+
+      allow create: if isOwner(userId)
+        && isVerified()
+        && isValidId(userId)
+        && isValidWorkspaceCreate(incoming());
+
+      allow update: if isOwner(userId)
+        && isVerified()
+        && isValidId(userId)
+        && isValidUserWorkspace(incoming())
+        && (
+          (
+            hasImmutableAccountFields() &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'email', 'professors', 'targetUniversities', 'targetCountries',
+              'scholarships', 'vaultData', 'drafts', 'lastSync', 'updatedAt'
+            ])
+          )
+        );
+
+      allow delete: if false;
+    }
+
+    // Server-managed AI discovery caches (Firebase Admin SDK only)
+    match /university_cache/{cacheKey} {
+      allow read, write: if false;
+    }
+
+    match /scholarship_cache/{cacheKey} {
+      allow read, write: if false;
+    }
+  }
+}

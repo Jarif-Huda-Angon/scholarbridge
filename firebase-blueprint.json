@@ -1,0 +1,115 @@
+{
+  "entities": {
+    "UserWorkspace": {
+      "title": "UserWorkspace",
+      "description": "Private per-user academic outreach workspace containing profile Document Vault, target countries, target universities, professors CRM pipeline, scholarships tracker, email drafts, and account quota metadata.",
+      "type": "object",
+      "properties": {
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 254,
+          "description": "Authenticated user's email address (PII, owner-only read)."
+        },
+        "tier": {
+          "type": "string",
+          "enum": ["free", "pro"],
+          "description": "Subscription tier controlling server-side draft quotas. Server-managed after creation."
+        },
+        "drafts_used_this_week": {
+          "type": "number",
+          "description": "Weekly AI draft usage counter. Server-managed after creation."
+        },
+        "professors": {
+          "type": "array",
+          "description": "Bounded list of professor CRM records for this user (max 500)."
+        },
+        "targetUniversities": {
+          "type": "array",
+          "description": "Bounded list of target university records (max 500)."
+        },
+        "targetCountries": {
+          "type": "array",
+          "description": "Bounded list of target country records (max 200)."
+        },
+        "scholarships": {
+          "type": "array",
+          "description": "Bounded list of tracked scholarship and program records (max 500)."
+        },
+        "vaultData": {
+          "type": "object",
+          "description": "User's Document Vault profile fields (academic background, scores, CV/SOP/proposal text, links)."
+        },
+        "drafts": {
+          "type": "object",
+          "description": "Map of professor IDs to generated email draft text."
+        },
+        "lastSync": {
+          "type": "number",
+          "description": "Client-displayed epoch millisecond timestamp of last successful save."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Immutable server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the latest update."
+        }
+      },
+      "required": ["email", "tier", "drafts_used_this_week"]
+    },
+    "UniversityCache": {
+      "title": "UniversityCache",
+      "description": "Server-managed cache of AI university scout queries written only via Firebase Admin SDK.",
+      "type": "object",
+      "properties": {
+        "results": {
+          "type": "array",
+          "description": "Cached university scout results."
+        },
+        "cachedAt": {
+          "type": "number",
+          "description": "Cache timestamp in milliseconds."
+        }
+      }
+    },
+    "ScholarshipCache": {
+      "title": "ScholarshipCache",
+      "description": "Server-managed cache of scholarship discovery queries written only via Firebase Admin SDK.",
+      "type": "object",
+      "properties": {
+        "results": {
+          "type": "array",
+          "description": "Cached scholarship discovery results."
+        },
+        "cachedAt": {
+          "type": "number",
+          "description": "Cache timestamp in milliseconds."
+        }
+      }
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": {
+        "$ref": "#/entities/UserWorkspace"
+      },
+      "description": "Owner-isolated user workspace storing Document Vault, CRM pipeline, scholarships, and drafts."
+    },
+    "/university_cache/{cacheKey}": {
+      "schema": {
+        "$ref": "#/entities/UniversityCache"
+      },
+      "description": "Server-only cached university discovery results (client access denied)."
+    },
+    "/scholarship_cache/{cacheKey}": {
+      "schema": {
+        "$ref": "#/entities/ScholarshipCache"
+      },
+      "description": "Server-only cached scholarship discovery results (client access denied)."
+    }
+  }
+}
