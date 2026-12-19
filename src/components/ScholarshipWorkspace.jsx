@@ -5,6 +5,7 @@ import {
   Lock, MessageSquare, Plus, RefreshCw, Search, Send, ShieldCheck, Sparkles, XCircle
 } from 'lucide-react';
 import ScholarshipDetailsPage from './ScholarshipDetailsPage';
+import MatchedProgramsExplorer from './MatchedProgramsExplorer';
 import {
   DEADLINE_WINDOW_OPTIONS,
   DEGREE_LEVEL_OPTIONS,
@@ -13,6 +14,7 @@ import {
   SCHOLARSHIP_EXAMPLE_PROMPTS,
   SCHOLARSHIP_STATUSES,
   getDeadlineReminderInfo,
+  getUmbrellaProgramMeta,
   isScholarshipClosed,
   matchesSubjectQuery,
   normalizeExternalUrl,
@@ -25,6 +27,7 @@ export default function ScholarshipWorkspace({
   discoveryState,
   isDiscovering,
   vaultData,
+  vaultProfile = {},
   missingProfileFields,
   onGoToVault,
   onRunDiscovery,
@@ -37,12 +40,16 @@ export default function ScholarshipWorkspace({
   onGenerateReadiness,
   isGeneratingReadiness,
   readinessError,
+  programResearchState = null,
+  isRunningProgramResearch = false,
+  onRunProgramDeepResearch,
   initialSubTab = 'discovery',
 }) {
   const [nowMs] = useState(() => Date.now());
   const [subTab, setSubTab] = useState(initialSubTab);
   const [activeDetailsId, setActiveDetailsId] = useState(null);
   const [activeDetailsSource, setActiveDetailsSource] = useState(null); // 'saved' | 'discovery'
+  const [activeDetailsSection, setActiveDetailsSection] = useState('overview'); // 'overview' | 'programs'
 
   // Interactive Counselor Q&A State
   const [counselorOpen, setCounselorOpen] = useState(false);
@@ -300,10 +307,20 @@ export default function ScholarshipWorkspace({
       <ScholarshipDetailsPage
         scholarship={activeScholarship.record}
         isSaved={activeScholarship.saved}
-        onBack={() => setActiveDetailsId(null)}
+        initialSection={activeDetailsSection}
+        savedScholarships={normalizedSaved}
+        vaultProfile={vaultProfile}
+        deepResearchState={programResearchState}
+        isRunningDeepResearch={isRunningProgramResearch}
+        onRunDeepResearch={onRunProgramDeepResearch}
+        onGoToVault={onGoToVault}
+        onBack={() => {
+          setActiveDetailsId(null);
+          setActiveDetailsSection('overview');
+        }}
         onSaveScholarship={(sch, initialStage = 'Saved') => {
           const saved = onSaveScholarship(sch, initialStage);
-          if (saved?.id) {
+          if (saved?.id && sch.id === activeScholarship.record.id) {
             setActiveDetailsId(saved.id);
             setActiveDetailsSource('saved');
           }
@@ -377,6 +394,17 @@ export default function ScholarshipWorkspace({
               }`}
             >
               AI Discovery
+            </button>
+            <button
+              type="button"
+              onClick={() => setSubTab('programs')}
+              className={`px-3.5 py-1.5 rounded-md text-xs font-bold transition-colors whitespace-nowrap tabular-nums ${
+                subTab === 'programs'
+                  ? 'bg-indigo-600 text-white shadow-sm'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              Matched Programs (52)
             </button>
             <button
               type="button"
@@ -1020,6 +1048,7 @@ export default function ScholarshipWorkspace({
                                 <button
                                   type="button"
                                   onClick={() => {
+                                    setActiveDetailsSection('overview');
                                     setActiveDetailsId(savedMatch ? savedMatch.id : sch.id);
                                     setActiveDetailsSource(savedMatch ? 'saved' : 'discovery');
                                   }}
@@ -1027,6 +1056,24 @@ export default function ScholarshipWorkspace({
                                 >
                                   View Full Analysis
                                 </button>
+
+                                {(() => {
+                                  const meta = getUmbrellaProgramMeta(sch);
+                                  if (!meta) return null;
+                                  return (
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setActiveDetailsSection('programs');
+                                        setActiveDetailsId(savedMatch ? savedMatch.id : sch.id);
+                                        setActiveDetailsSource(savedMatch ? 'saved' : 'discovery');
+                                      }}
+                                      className="px-3 py-2 rounded-lg text-xs font-bold bg-slate-950 hover:bg-slate-800 border border-indigo-500/40 text-indigo-300 inline-flex items-center transition-colors whitespace-nowrap tabular-nums"
+                                    >
+                                      Explore {meta.count} Tracks <ArrowRight size={12} className="ml-1" />
+                                    </button>
+                                  );
+                                })()}
 
                                 {savedMatch ? (
                                   <select
@@ -1108,6 +1155,22 @@ export default function ScholarshipWorkspace({
             </>
           )}
         </div>
+      )}
+
+      {/* ========================================================= */}
+      {/* TAB 1B: 52+ MATCHED PROGRAMS EXPLORER (EMJM, SH, DAAD...) */}
+      {/* ========================================================= */}
+      {subTab === 'programs' && (
+        <MatchedProgramsExplorer
+          scopeUmbrellaKey="all"
+          vaultProfile={vaultProfile}
+          savedScholarships={normalizedSaved}
+          onSaveProgram={(record, stage) => onSaveScholarship(record, stage)}
+          onRunDeepResearch={onRunProgramDeepResearch}
+          deepResearchState={programResearchState}
+          isRunningDeepResearch={isRunningProgramResearch}
+          onGoToVault={onGoToVault}
+        />
       )}
 
       {/* ========================================== */}

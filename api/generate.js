@@ -5,6 +5,12 @@ import {
   VERIFIED_SCHOLARSHIP_REGISTRY,
   selectRelevantRegistryScholarships,
 } from '../server/scholarshipRegistry.js';
+import {
+  VERIFIED_SUB_PROGRAMS,
+  getCatalogProgramsForProfile,
+  getUmbrellaCounts,
+  findUmbrellaKeyForScholarship,
+} from '../server/programCatalog.js';
 
 let db = null;
 const hasAdminConfig = Boolean(
@@ -35,6 +41,7 @@ if (hasAdminConfig) {
 const memoryUsers = new Map();
 const universityCache = new Map();
 const scholarshipCache = new Map();
+const programResearchCache = new Map();
 const FOURTEEN_DAYS_MS = 14 * 24 * 60 * 60 * 1000;
 
 function slugify(value = '') {
@@ -1281,12 +1288,306 @@ Return STRICTLY a JSON object with these exact keys:
   });
 }
 
+async function handleProgramCatalog(req, res) {
+  const { umbrellaKey = 'all', moiFilter = 'all', query = '', profile = {} } = req.body || {};
+  const programs = getCatalogProgramsForProfile({
+    umbrellaKey,
+    moiFilter,
+    query,
+    profile,
+  });
+
+  const allForCounts = getCatalogProgramsForProfile({ umbrellaKey, moiFilter: 'all', query, profile });
+  const moiCounts = {
+    all: allForCounts.length,
+    moi_accepted: allForCounts.filter((p) => p.moiStatus === 'moi_accepted').length,
+    conditional: allForCounts.filter((p) => p.moiStatus === 'conditional').length,
+    ielts_required: allForCounts.filter((p) => p.moiStatus === 'ielts_required').length,
+  };
+
+  return res.status(200).json({
+    programs,
+    umbrellas: getUmbrellaCounts(),
+    totalCatalogCount: VERIFIED_SUB_PROGRAMS.length,
+    moiCounts,
+  });
+}
+
+function buildProgramResearchCacheKey({ umbrellaKey, customQuery, moiPreference, profile }) {
+  return [
+    slugify(umbrellaKey || 'all'),
+    slugify(moiPreference || 'all'),
+    slugify(customQuery || 'default'),
+    slugify(profile.nationality || 'any'),
+    slugify(profile.cgpa || 'any'),
+    slugify(profile.englishTestType || 'any'),
+    slugify(String(profile.cvSummary || '').slice(0, 120) || 'nocv'),
+  ].join('_');
+}
+
+function findMatchingSubProgram(name = '', acronym = '', officialUrl = '') {
+  const cleanName = String(name || '').toLowerCase().trim();
+  const cleanAcronym = String(acronym || '').toLowerCase().trim();
+  const cleanUrl = String(officialUrl || '').toLowerCase().trim();
+
+  return (
+    VERIFIED_SUB_PROGRAMS.find((entry) => {
+      if (cleanAcronym && entry.acronym.toLowerCase() === cleanAcronym) return true;
+      if (cleanName && (entry.programName.toLowerCase().includes(cleanName) || cleanName.includes(entry.programName.toLowerCase()))) return true;
+      if (cleanName && entry.acronym.length >= 3 && new RegExp(`\\b${entry.acronym.toLowerCase()}\\b`).test(cleanName)) return true;
+      try {
+        if (cleanUrl && entry.officialUrl && cleanUrl.includes(new URL(entry.officialUrl).hostname)) return true;
+      } catch {
+        // ignore invalid url
+      }
+      return false;
+    }) || null
+  );
+}
+
+async function handleProgramDeepResearch(req, res, uid) {
+  const {
+    umbrellaKey = 'all',
+    umbrellaName = '',
+    customQuery = '',
+    moiPreference = 'prefer_moi',
+    profile = {},
+    count = 10,
+    forceRefresh = false,
+  } = req.body || {};
+
+  const targetCount = Math.max(6, Math.min(12, Number(count) || 10));
+  const resolvedUmbrellaKey = umbrellaKey && umbrellaKey !== 'all'
+    ? umbrellaKey
+    : findUmbrellaKeyForScholarship({ name: umbrellaName }) || 'all';
+
+  const cacheKey = buildProgramResearchCacheKey({
+    umbrellaKey: resolvedUmbrellaKey,
+    customQuery,
+    moiPreference,
+    profile,
+  });
+
+  if (!forceRefresh) {
+    const cached = programResearchCache.get(cacheKey);
+    if (cached && Date.now() - cached.cachedAt < FOURTEEN_DAYS_MS) {
+      return res.status(200).json({ ...cached, cached: true });
+    }
+  }
+
+  const apiKey = process.env.GEMINI_API_KEY || process.env.GEMINI_API_SECRET_KEY;
+  if (!apiKey) {
+    return res.status(500).json({
+      error: 'GEMINI_API_KEY_MISSING',
+      message: 'Gemini API key is not configured. Please add GEMINI_API_KEY in Settings > Secrets.',
+    });
+  }
+
+  const { tier, draftsUsed, userRef } = await getUserQuotaState(uid);
+  if (tier === 'free' && draftsUsed >= 10) {
+    return res.status(403).json({ error: 'LIMIT_REACHED' });
+  }
+
+  const ai = new GoogleGenAI({
+    apiKey,
+    httpOptions: {
+      headers: {
+        'User-Agent': 'aistudio-build',
+      },
+    },
+  });
+
+  const todayIso = new Date().toISOString().slice(0, 10);
+  const nationality = profile.nationality || 'International student';
+  const catalogPool = getCatalogProgramsForProfile({
+    umbrellaKey: resolvedUmbrellaKey,
+    profile,
+    moiFilter: 'all',
+    query: '',
+  }).slice(0, 20);
+
+  const catalogReference = catalogPool
+    .map(
+      (p, i) =>
+        `${i + 1}. [${p.acronym}] ${p.programName} (${p.countries}) | Umbrella: ${p.umbrellaName} | MOI: ${p.moiStatus} | Deadline: ${p.deadline} | URL: ${p.officialUrl}`
+    )
+    .join('\n');
+
+  const fullProfileText = [
+    `Full Name: ${profile.fullName || 'Applicant'}`,
+    `Nationality / Location: ${nationality} / ${profile.residenceCountry || nationality}`,
+    `Highest Degree & Institution: ${profile.highestQualification || 'Not specified'} — ${profile.currentInstitution || 'Not specified'} (Grad Year: ${profile.graduationYear || 'Unspecified'})`,
+    `CGPA / GPA: ${profile.cgpa || 'Not specified'}`,
+    `English Proficiency Status: ${profile.englishTestType || 'Not Taken Yet'} ${profile.englishScore ? `(${profile.englishScore})` : ''}`.trim(),
+    `Standardized Tests: ${profile.standardizedTestType || 'None'} ${profile.standardizedScore ? `(${profile.standardizedScore})` : ''}`.trim(),
+    `Target Degree: ${profile.targetDegree || "Master's / MSc"}`,
+    `Target Fields / Discipline: ${profile.academicDiscipline || 'Computer Science, AI, Data Science'}`,
+    `Preferred Destinations: ${profile.preferredDestinations || 'Europe, Worldwide'}`,
+    `Funding Preference: ${profile.fundingPreference || 'Fully Funded'}`,
+    `Research Interests & Experience: ${profile.ongoingResearch || 'Not specified'}`,
+    profile.cvSummary ? `Full CV / Publications / Startups / Projects:\n${String(profile.cvSummary).slice(0, 3200)}` : '',
+    profile.sopSummary ? `SOP Context:\n${String(profile.sopSummary).slice(0, 700)}` : '',
+    profile.proposalSummary ? `Research Proposal Context:\n${String(profile.proposalSummary).slice(0, 600)}` : '',
+  ].filter(Boolean).join('\n');
+
+  const moiInstruction =
+    moiPreference === 'moi_accepted'
+      ? `Strongly prioritize programmes where Medium of Instruction (MOI) is accepted for ${nationality}, and clearly flag any programme where MOI is NOT accepted.`
+      : moiPreference === 'ielts_required'
+        ? 'Include top programmes accepting IELTS/TOEFL scores.'
+        : `Include the strongest matches across MOI-friendly and IELTS-required tracks, and clearly flag whether MOI is accepted for ${nationality}.`;
+
+  const scopeDesc = resolvedUmbrellaKey !== 'all'
+    ? `ONLY inside the "${umbrellaName || catalogPool[0]?.umbrellaName || resolvedUmbrellaKey}" umbrella (list distinct individual programmes/tracks under it!)`
+    : 'Across Erasmus Mundus Joint Masters (EMJM), European English-taught MSc programs, and applied AI / Research Master’s or Direct PhD tracks';
+
+  const systemInstruction = [
+    `You are an experienced graduate admissions advisor advising an applicant on ${todayIso}.`,
+    `Search and evaluate ${targetCount} real, currently open/upcoming 2027–2028 / 2027–2029 programmes ${scopeDesc}.`,
+    'ONLY use official consortium or university URLs (never third-party blogs).',
+    'For every programme, be brutally honest about the exact MOI rule for the applicant’s nationality ("moi_accepted", "conditional", or "ielts_required"). Never claim MOI is accepted when a programme mandates IELTS/TOEFL.',
+    'Explain Selection Weighting (grades vs. research/publications/industry experience) and write ONE crisp, specific sentence explaining why this exact student’s CV/profile (reference their actual CGPA, papers, citations, apps, startups, or research from their Vault!) is competitive or what gap to close.',
+    'Keep each string concise so all JSON items return quickly. Respond ONLY with valid JSON, no markdown fences.',
+  ].join(' ');
+
+  const prompt = `Applicant Profile & Document Vault:
+${fullProfileText}
+
+Research Scope: ${scopeDesc}
+MOI Guidance: ${moiInstruction}
+${customQuery ? `Custom Request: "${customQuery}"` : ''}
+
+Verified Official Catalog Candidates (prefer these verified URLs and add other real official tracks if helpful):
+${catalogReference}
+
+Return STRICTLY valid JSON:
+{
+  "advisorSummary": "2-3 concise sentences summarizing this student's competitiveness (mentioning real details from their CV/CGPA/publications/MOI status) and concrete next step.",
+  "programs": [
+    {
+      "acronym": "short code (e.g. EMAI, BDMA, ELTE, Padua)",
+      "programName": "Official Programme Name & University/Consortium",
+      "umbrellaName": "Parent scholarship/umbrella name",
+      "countries": "Country or Countries",
+      "officialUrl": "https://official-university-or-consortium-url",
+      "deadline": "Upcoming 2027-2028/2027-2029 deadline window",
+      "fundingType": "Concise funding type (full stipend / tuition waiver / partial)",
+      "moiStatus": "moi_accepted | conditional | ielts_required",
+      "moiRuleForNationality": "Exact 1-sentence MOI rule specifically for ${nationality}",
+      "selectionWeighting": "Grades % vs Research/Experience % breakdown (1 concise line)",
+      "competitiveReason": "1 crisp sentence referencing this student's actual CGPA, publications, startups/projects, or research fit",
+      "targetFields": ["3-4 tags"],
+      "matchPercentage": 85,
+      "matchTier": "Strong Match | Potential Match | Needs IELTS / TOEFL | Reach / Verify"
+    }
+  ]
+}`;
+
+  const { response, modelUsed, grounded } = await generateWithFallback(ai, {
+    contents: prompt,
+    config: {
+      systemInstruction,
+      tools: [{ googleSearch: {} }],
+    },
+    allowUngroundedFallback: true,
+  });
+
+  const rawText = response?.text || '';
+  const sources = extractGroundingSources(response?.interaction);
+  const parsedObj = extractJSONObject(rawText);
+  const rawPrograms = Array.isArray(parsedObj?.programs)
+    ? parsedObj.programs
+    : extractJSONArray(rawText);
+
+  if (!Array.isArray(rawPrograms) || rawPrograms.length === 0) {
+    return res.status(502).json({
+      error: 'PROGRAM_RESEARCH_PARSE_FAILED',
+      message: 'Could not parse structured program comparison results. Please retry.',
+    });
+  }
+
+  const verifiedAt = Date.now();
+  const programs = rawPrograms.slice(0, 12).map((item, idx) => {
+    const matched = findMatchingSubProgram(item?.programName, item?.acronym, item?.officialUrl);
+    const rawMoi = String(item?.moiStatus || '').toLowerCase().trim();
+    const moiStatus = ['moi_accepted', 'conditional', 'ielts_required'].includes(rawMoi)
+      ? rawMoi
+      : matched?.moiStatus || 'conditional';
+
+    const rawUrl = String(item?.officialUrl || '').trim();
+    const officialUrl = /^https?:\/\//i.test(rawUrl)
+      ? rawUrl
+      : matched?.officialUrl || sources[idx]?.uri || '';
+
+    const rawScore = Number(item?.matchPercentage);
+    const matchPercentage = Number.isFinite(rawScore)
+      ? Math.max(40, Math.min(98, Math.round(rawScore)))
+      : 78;
+
+    let matchTier = String(item?.matchTier || '').trim();
+    if (!['Strong Match', 'Potential Match', 'Needs IELTS / TOEFL', 'Reach / Verify'].includes(matchTier)) {
+      matchTier = matchPercentage >= 84 ? 'Strong Match' : moiStatus === 'ielts_required' ? 'Needs IELTS / TOEFL' : 'Potential Match';
+    }
+
+    return {
+      id: matched?.id || `ai_prog_${slugify(item?.acronym || item?.programName)}_${idx}`,
+      acronym: String(item?.acronym || matched?.acronym || '').trim(),
+      programName: String(item?.programName || matched?.programName || 'Unnamed Programme').trim(),
+      umbrellaKey: matched?.umbrellaKey || resolvedUmbrellaKey || 'all',
+      umbrellaName: String(item?.umbrellaName || matched?.umbrellaName || umbrellaName || 'Matched Graduate Programme').trim(),
+      countries: String(item?.countries || matched?.countries || 'Europe').trim(),
+      universities: matched?.universities || '',
+      degreeLevel: matched?.degreeLevel || profile.targetDegree || "Master's / MSc",
+      officialUrl,
+      deadline: String(item?.deadline || matched?.deadline || 'Verify 2027–2028 cycle on portal').trim(),
+      deadlineCycle: matched?.deadlineCycle || '2027–2028 / 2027–2029 Intake',
+      fundingType: String(item?.fundingType || matched?.fundingType || 'Check official portal').trim(),
+      moiStatus,
+      moiRuleForNationality: String(item?.moiRuleForNationality || matched?.moiRule || 'Verify MOI rule directly on official portal.').trim(),
+      selectionWeighting: String(item?.selectionWeighting || matched?.selectionWeighting || 'Holistic academic & research evaluation.').trim(),
+      competitiveReason: String(item?.competitiveReason || matched?.competitivenessAngle || '').trim(),
+      targetFields: normalizeStringArray(item?.targetFields).length > 0
+        ? normalizeStringArray(item?.targetFields)
+        : matched?.targetFields || [],
+      matchPercentage,
+      matchTier,
+      sourceVerified: Boolean(matched || grounded),
+      isAiDeepResearch: true,
+    };
+  });
+
+  await deductUserQuota(uid, tier, userRef);
+
+  const resultPayload = {
+    advisorSummary: String(parsedObj?.advisorSummary || '').trim(),
+    programs,
+    sources,
+    grounded,
+    modelUsed,
+    umbrellaKey: resolvedUmbrellaKey,
+    cachedAt: verifiedAt,
+    cached: false,
+  };
+
+  programResearchCache.set(cacheKey, resultPayload);
+  return res.status(200).json(resultPayload);
+}
+
 export default async function handler(req, res) {
   if (req.method !== 'POST') {
     return res.status(405).json({ error: 'Method Not Allowed' });
   }
 
   const { action, prompt, systemPrompt, uid } = req.body || {};
+  if (action === 'program_catalog') {
+    try {
+      return await handleProgramCatalog(req, res);
+    } catch (err) {
+      console.error('Program Catalog Error:', err.message);
+      return res.status(500).json({ error: 'CATALOG_FAILED', message: err.message });
+    }
+  }
+
   if (!uid) {
     return res.status(401).json({ error: 'Unauthorized: No User ID provided.' });
   }
@@ -1303,6 +1604,9 @@ export default async function handler(req, res) {
     }
     if (action === 'scholarship_counselor') {
       return await handleScholarshipCounselor(req, res, uid);
+    }
+    if (action === 'program_deep_research') {
+      return await handleProgramDeepResearch(req, res, uid);
     }
 
     if (!prompt || typeof prompt !== 'string') {

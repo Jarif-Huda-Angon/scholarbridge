@@ -437,6 +437,8 @@ export default function App() {
   const [isDiscoveringScholarships, setIsDiscoveringScholarships] = useState(false);
   const [isGeneratingScholarshipReadiness, setIsGeneratingScholarshipReadiness] = useState(false);
   const [scholarshipReadinessError, setScholarshipReadinessError] = useState('');
+  const [programResearchState, setProgramResearchState] = useState(null);
+  const [isRunningProgramResearch, setIsRunningProgramResearch] = useState(false);
 
   const [drafts, setDrafts] = useState(() => {
     if (isFirebaseConfigured) return {};
@@ -972,8 +974,79 @@ export default function App() {
     preferredDestinations: vaultData.preferredDestinations || '',
     fundingPreference: vaultData.fundingPreference || '',
     ongoingResearch: vaultData.ongoingResearch || '',
-    cvSummary: (vaultData.cvText || '').trim().slice(0, 700),
+    cvSummary: (vaultData.cvText || '').trim().slice(0, 3500),
+    sopSummary: (vaultData.sopText || '').trim().slice(0, 800),
+    proposalSummary: (vaultData.proposalText || '').trim().slice(0, 800),
+    hasSop: Boolean(vaultData.sopText?.trim()),
+    hasProposal: Boolean(vaultData.proposalText?.trim()),
   });
+
+  const runProgramDeepResearch = async ({
+    umbrellaKey = 'all',
+    umbrellaName = '',
+    customQuery = '',
+    moiPreference = 'prefer_moi',
+    count = 10,
+    forceRefresh = false,
+  } = {}) => {
+    const user = isFirebaseConfigured ? auth?.currentUser : getStoredLocalUser();
+    if (!user) {
+      setProgramResearchState({ error: 'Authentication required. Please sign in again.' });
+      return;
+    }
+
+    setIsRunningProgramResearch(true);
+    setProgramResearchState((prev) => ({ ...(prev || {}), error: '' }));
+
+    try {
+      const response = await fetch('/api/generate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'program_deep_research',
+          uid: user.uid,
+          umbrellaKey,
+          umbrellaName,
+          customQuery,
+          moiPreference,
+          count,
+          forceRefresh,
+          profile: buildVaultProfilePayload(),
+        }),
+      });
+
+      const data = await response.json();
+      if (response.status === 403 && data.error === 'LIMIT_REACHED') {
+        setProgramResearchState({
+          error: 'Weekly free AI search limit reached. Upgrade to Pro for unlimited deep program audits.',
+        });
+        return;
+      }
+      if (!response.ok) {
+        throw new Error(data.message || data.error || 'Program deep research failed.');
+      }
+
+      setProgramResearchState({
+        advisorSummary: data.advisorSummary || '',
+        programs: data.programs || [],
+        sources: data.sources || [],
+        grounded: Boolean(data.grounded),
+        cached: Boolean(data.cached),
+        modelUsed: data.modelUsed || '',
+        umbrellaKey: data.umbrellaKey || umbrellaKey,
+        cachedAt: data.cachedAt || Date.now(),
+        error: '',
+      });
+      return true;
+    } catch (err) {
+      setProgramResearchState({
+        error: err.message || 'Could not complete deep programme research.',
+      });
+      return false;
+    } finally {
+      setIsRunningProgramResearch(false);
+    }
+  };
 
   const runScholarshipDiscovery = async ({ query = '', filters = {}, forceRefresh = false } = {}) => {
     if (missingScholarshipRequirements.length > 0) return;
@@ -2162,6 +2235,7 @@ export default function App() {
               discoveryState={scholarshipDiscoveryState}
               isDiscovering={isDiscoveringScholarships}
               vaultData={vaultData}
+              vaultProfile={buildVaultProfilePayload()}
               missingProfileFields={missingScholarshipRequirements}
               onGoToVault={() => setActiveTab('vault')}
               onRunDiscovery={runScholarshipDiscovery}
@@ -2174,6 +2248,9 @@ export default function App() {
               onGenerateReadiness={handleGenerateScholarshipReadiness}
               isGeneratingReadiness={isGeneratingScholarshipReadiness}
               readinessError={scholarshipReadinessError}
+              programResearchState={programResearchState}
+              isRunningProgramResearch={isRunningProgramResearch}
+              onRunProgramDeepResearch={runProgramDeepResearch}
             />
           )}
           {activeTab === 'universities' && renderTargetUniversities()}

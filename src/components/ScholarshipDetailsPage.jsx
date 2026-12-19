@@ -7,9 +7,11 @@ import {
 import {
   SCHOLARSHIP_STATUSES,
   getDeadlineReminderInfo,
+  getUmbrellaProgramMeta,
   normalizeExternalUrl,
   normalizeScholarshipStatus,
 } from '../utils/scholarships';
+import MatchedProgramsExplorer from './MatchedProgramsExplorer';
 
 const VerificationBadge = ({ verified }) =>
   verified ? (
@@ -33,9 +35,20 @@ export default function ScholarshipDetailsPage({
   onGenerateReadiness,
   isGeneratingReadiness,
   readinessError,
+  initialSection = 'overview',
+  savedScholarships = [],
+  vaultProfile = {},
+  deepResearchState = null,
+  isRunningDeepResearch = false,
+  onRunDeepResearch,
+  onGoToVault,
 }) {
   const [showPassword, setShowPassword] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const umbrellaMeta = getUmbrellaProgramMeta(scholarship);
+  const [activeSection, setActiveSection] = useState(
+    initialSection === 'programs' && umbrellaMeta ? 'programs' : 'overview'
+  );
 
   if (!scholarship) return null;
 
@@ -162,6 +175,56 @@ export default function ScholarshipDetailsPage({
           )}
         </div>
       </div>
+
+      {/* Umbrella Nested Sub-Programs Tab Switcher (e.g., Erasmus Mundus Joint Masters -> 24 EMJM Tracks) */}
+      {umbrellaMeta && (
+        <div className="flex flex-wrap items-center justify-between gap-3 bg-slate-900 border border-slate-800 rounded-xl p-2">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => setActiveSection('overview')}
+              className={`px-4 py-2 rounded-lg text-xs font-bold transition-colors whitespace-nowrap ${
+                activeSection === 'overview'
+                  ? 'bg-indigo-600 text-white shadow-sm'
+                  : 'text-slate-400 hover:text-slate-100 hover:bg-slate-800'
+              }`}
+            >
+              Overview & 11-Criteria Audit
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveSection('programs')}
+              className={`px-4 py-2 rounded-lg text-xs font-bold transition-colors whitespace-nowrap tabular-nums inline-flex items-center gap-1.5 ${
+                activeSection === 'programs'
+                  ? 'bg-indigo-600 text-white shadow-sm'
+                  : 'text-slate-300 hover:text-white hover:bg-slate-800'
+              }`}
+            >
+              <Globe size={13} />
+              All {umbrellaMeta.shortLabel} ({umbrellaMeta.count})
+            </button>
+          </div>
+          <span className="text-[11px] text-slate-400 px-2 hidden sm:inline">
+            Compare MOI rules, deadlines & selection weighting per track
+          </span>
+        </div>
+      )}
+
+      {activeSection === 'programs' && umbrellaMeta ? (
+        <MatchedProgramsExplorer
+          scopeUmbrellaKey={umbrellaMeta.key}
+          scopeUmbrellaName={scholarship.name}
+          vaultProfile={vaultProfile}
+          savedScholarships={savedScholarships}
+          onSaveProgram={(record, stage) => onSaveScholarship(record, stage)}
+          onRunDeepResearch={onRunDeepResearch}
+          deepResearchState={deepResearchState}
+          isRunningDeepResearch={isRunningDeepResearch}
+          compactHeader
+          onGoToVault={onGoToVault}
+        />
+      ) : (
+        <>
 
       {/* Verification & Accuracy Notice */}
       <div className={`rounded-xl border p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs ${
@@ -721,6 +784,8 @@ export default function ScholarshipDetailsPage({
           </div>
         </div>
       </div>
+        </>
+      )}
     </div>
   );
 }

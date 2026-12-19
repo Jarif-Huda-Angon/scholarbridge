@@ -295,3 +295,117 @@ export const normalizeExternalUrl = (url) => {
   if (/^https?:\/\//i.test(trimmed)) return trimmed;
   return `https://${trimmed}`;
 };
+
+export const UMBRELLA_PROGRAM_META = [
+  { key: 'erasmus_emjm', label: 'Erasmus Mundus Joint Masters (EMJM)', shortLabel: 'EMJM Programs', count: 24, match: ['erasmus', 'emjm'] },
+  { key: 'stipendium_hungaricum', label: 'Stipendium Hungaricum Scholarship', shortLabel: 'Hungary Tracks', count: 5, match: ['stipendium hungaricum', 'tempus', 'hungary'] },
+  { key: 'daad_germany', label: 'DAAD & German English-Taught MSc Programs', shortLabel: 'Germany MSc', count: 5, match: ['daad', 'deutschlandstipendium', 'max planck', 'helmholtz'] },
+  { key: 'finland_masters', label: 'Finland Scholarship & Finnish University Grants', shortLabel: 'Finland MSc', count: 4, match: ['finland', 'aalto', 'helsinki'] },
+  { key: 'nl_masters', label: 'NL Scholarship & Dutch University Grants', shortLabel: 'Dutch MSc', count: 3, match: ['nl scholarship', 'dutch', 'tu delft', 'twente', 'uva'] },
+  { key: 'italy_iyt_dsu', label: 'Invest Your Talent in Italy & Regional DSU', shortLabel: 'Italy MSc', count: 4, match: ['italy', 'iyt', 'dsu', 'invest your talent'] },
+  { key: 'mext_japan', label: 'MEXT Scholarship — University Recommendation (Japan)', shortLabel: 'Japan / MEXT', count: 4, match: ['mext', 'japan'] },
+  { key: 'us_direct_phd', label: 'US Funded CS/AI Graduate & Direct PhD Tracks', shortLabel: 'US Direct PhD', count: 3, match: ['direct-entry phd', 'us university', 'fulbright', 'knight-hennessy'] },
+];
+
+export const getUmbrellaProgramMeta = (scholarship = {}) => {
+  const hay = `${scholarship?.name || ''} ${scholarship?.provider || ''} ${scholarship?.country || ''}`.toLowerCase();
+  return UMBRELLA_PROGRAM_META.find((u) => u.match.some((kw) => hay.includes(kw))) || null;
+};
+
+export const MOI_FILTER_OPTIONS = [
+  { value: 'all', label: 'All English Rules' },
+  { value: 'moi_accepted', label: 'MOI Accepted' },
+  { value: 'conditional', label: 'Case-by-Case / Verify' },
+  { value: 'ielts_required', label: 'IELTS / TOEFL Required' },
+];
+
+export const getMoiStatusMeta = (status) => {
+  if (status === 'moi_accepted') {
+    return {
+      label: 'MOI Accepted',
+      tone: 'text-emerald-300 bg-emerald-500/15 border-emerald-500/35',
+    };
+  }
+  if (status === 'ielts_required') {
+    return {
+      label: 'IELTS / TOEFL Req.',
+      tone: 'text-rose-300 bg-rose-500/15 border-rose-500/35',
+    };
+  }
+  return {
+    label: 'Verify / Case-by-Case',
+    tone: 'text-amber-300 bg-amber-500/15 border-amber-500/35',
+  };
+};
+
+export const subProgramToScholarshipRecord = (prog = {}, initialStage = 'Saved') => {
+  const title = prog.acronym && !String(prog.programName || '').includes(prog.acronym)
+    ? `${prog.acronym} — ${prog.programName}`
+    : prog.programName || prog.acronym || 'Matched Graduate Programme';
+
+  return normalizeScholarshipRecord({
+    id: `sub_${prog.id || Date.now()}`,
+    name: title,
+    provider: prog.universities || prog.umbrellaName || 'Consortium / University',
+    country: prog.countries || 'Europe',
+    degreeLevels: [prog.degreeLevel || "Master's / MSc"],
+    eligibleDisciplines: Array.isArray(prog.targetFields) ? prog.targetFields : [],
+    fundingCoverage: prog.fundingType || 'Scholarship / Waiver',
+    amount: prog.fundingType || 'Check official portal',
+    overview: prog.selectionWeighting ? `Selection Weighting: ${prog.selectionWeighting}` : '',
+    languageRequirements: prog.moiRuleForNationality || prog.moiRule || 'Verify on official portal',
+    closingDate: prog.deadline || 'Verify on official portal',
+    deadlineStatus: 'Upcoming',
+    officialUrl: prog.officialUrl || '',
+    portalUrl: prog.officialUrl || '',
+    sourceLinks: prog.officialUrl ? [prog.officialUrl] : [],
+    classification: prog.matchTier === 'Strong Match' ? 'Strong Match' : 'Potential Match',
+    matchPercentage: typeof prog.matchPercentage === 'number' ? prog.matchPercentage : 80,
+    whyItMatches: prog.competitiveReason || '',
+    satisfiedRequirements: prog.moiStatus === 'moi_accepted' ? ['MOI-friendly track flagged for review'] : [],
+    uncertainRequirements: prog.moiStatus !== 'moi_accepted' ? [prog.moiRuleForNationality || prog.moiRule || 'Confirm English language rule'] : [],
+    unmetRequirements: [],
+    additionalInfoNeeded: [],
+    status: initialStage,
+    registryVerified: Boolean(prog.sourceVerified),
+    grounded: Boolean(prog.sourceVerified),
+    lastVerifiedAt: Date.now(),
+  });
+};
+
+export const programsToMarkdownTable = (programs = [], nationality = 'International') => {
+  const header = `| Program & Country | Official URL | Deadline | Funding Type | MOI Rule (${nationality}) | Selection Weighting | Why Your Profile Fits |\n|---|---|---|---|---|---|---|`;
+  const cleanCell = (v) => String(v || '—').replace(/\|/g, '/').replace(/\n+/g, ' ').trim();
+  const rows = programs.map((p) => {
+    const label = p.acronym ? `**${cleanCell(p.acronym)}** — ${cleanCell(p.programName)} (${cleanCell(p.countries)})` : `${cleanCell(p.programName)} (${cleanCell(p.countries)})`;
+    return `| ${label} | ${cleanCell(p.officialUrl)} | ${cleanCell(p.deadline)} | ${cleanCell(p.fundingType)} | ${cleanCell(p.moiRuleForNationality || p.moiRule)} | ${cleanCell(p.selectionWeighting)} | ${cleanCell(p.competitiveReason)} |`;
+  });
+  return [header, ...rows].join('\n');
+};
+
+export const programsToCsv = (programs = []) => {
+  const esc = (v) => `"${String(v ?? '').replace(/"/g, '""').replace(/\r?\n/g, ' ')}"`;
+  const cols = [
+    'Acronym', 'Program Name', 'Umbrella', 'Countries', 'Match %', 'MOI Status',
+    'MOI Rule', 'Deadline', 'Funding Type', 'Selection Weighting', 'Why Profile Fits', 'Official URL',
+  ];
+  const lines = [cols.map(esc).join(',')];
+  for (const p of programs) {
+    lines.push([
+      p.acronym || '',
+      p.programName || '',
+      p.umbrellaName || '',
+      p.countries || '',
+      p.matchPercentage ?? '',
+      getMoiStatusMeta(p.moiStatus).label,
+      p.moiRuleForNationality || p.moiRule || '',
+      p.deadline || '',
+      p.fundingType || '',
+      p.selectionWeighting || '',
+      p.competitiveReason || '',
+      p.officialUrl || '',
+    ].map(esc).join(','));
+  }
+  return lines.join('\n');
+};
+
