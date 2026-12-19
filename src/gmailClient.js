@@ -158,6 +158,27 @@ export async function connectGmail({ forceConsent = false } = {}) {
     rememberedUserEmail = cachedUserEmail || rememberedUserEmail;
     emitGmailState();
     return { email: cachedUserEmail, accessToken: cachedAccessToken };
+  } catch (err) {
+    const code = err?.code || '';
+    const host = typeof window !== 'undefined' ? window.location.hostname : '';
+    if (code === 'auth/unauthorized-domain') {
+      const wrapped = new Error(
+        `This domain (${host || 'current site'}) isn't authorized for Google sign-in yet. Ask the app owner to add it under Firebase Authentication → Settings → Authorized domains. Meanwhile, "Open in Gmail" works immediately without signing in.`
+      );
+      wrapped.code = code;
+      throw wrapped;
+    }
+    if (code === 'auth/popup-blocked') {
+      const wrapped = new Error('Google sign-in popup was blocked by your browser. Allow pop-ups for this site and try again, or use "Open in Gmail".');
+      wrapped.code = code;
+      throw wrapped;
+    }
+    if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+      const wrapped = new Error('Google sign-in window was closed before finishing. Click again to connect, or use "Open in Gmail".');
+      wrapped.code = code;
+      throw wrapped;
+    }
+    throw err;
   } finally {
     isSigningIn = false;
   }
