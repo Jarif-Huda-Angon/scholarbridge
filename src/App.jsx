@@ -929,6 +929,72 @@ export default function App() {
         }
       };
 
+      const attemptMinimalCreateAndMerge = async () => {
+        const extraTags = [];
+        try {
+          await setDoc(docRef, {
+            email: String(userEmail || '').slice(0, 254),
+            tier: 'free',
+            drafts_used_this_week: 0,
+          });
+          cloudDocExistsRef.current = true;
+          extraTags.push('minCreate=ok');
+        } catch (minCreateErr) {
+          extraTags.push(`minCreate=${minCreateErr?.code || 'denied'}`);
+          return { ok: false, extraTags };
+        }
+
+        // Minimal doc now exists; try merging the full workspace without optional timestamps
+        const mergePayload = buildFirestorePayload(workspace, userEmail, false, syncTimestamp, false);
+        try {
+          await setDoc(docRef, mergePayload, { merge: true });
+          useServerTimestampsRef.current = false;
+          return { ok: true, extraTags };
+        } catch {
+          // Isolate which exact optional field(s) fail firestore.rules
+          const failedFields = [];
+          const fieldOrder = [
+            'lastSync',
+            'drafts',
+            'targetCountries',
+            'targetUniversities',
+            'professors',
+            'scholarships',
+            'vaultData',
+          ];
+          for (const fieldKey of fieldOrder) {
+            if (!(fieldKey in mergePayload)) continue;
+            try {
+              await setDoc(docRef, { [fieldKey]: mergePayload[fieldKey] }, { merge: true });
+            } catch (fieldErr) {
+              failedFields.push(`${fieldKey}(${fieldErr?.code || 'denied'})`);
+            }
+          }
+          if (failedFields.length === 0) {
+            useServerTimestampsRef.current = false;
+            return { ok: true, extraTags };
+          }
+          extraTags.push(`badFields=${failedFields.join(',')}`);
+          return { ok: false, extraTags };
+        }
+      };
+
+      const handlePermissionDeniedExhausted = async (errObj, isCreateAttempt) => {
+        const fb = await attemptWithoutTimestampsFallback(isCreateAttempt);
+        if (fb.ok) return true;
+        const extraTags = fb.attempted ? ['noTs=denied'] : [];
+        if (isCreateAttempt && !cloudDocExistsRef.current) {
+          const minRes = await attemptMinimalCreateAndMerge();
+          if (minRes.ok) return true;
+          extraTags.push(...minRes.extraTags);
+        }
+        const diag = await buildWriteDiagnosticTag(docRef, lastAttemptPayload, lastAttemptIsCreate, uid, extraTags);
+        errObj.syncDiagnostic = diag;
+        console.error('Firestore Write Diagnostic:', diag);
+        logStructuredFirestoreError(errObj, OperationType.WRITE, pathForWrite);
+        return false;
+      };
+
       const initialIsCreate = !cloudDocExistsRef.current;
       try {
         await attemptWrite(initialIsCreate);
@@ -950,13 +1016,8 @@ export default function App() {
               return;
             } catch (retryWithTsError) {
               if (isPermissionDeniedError(retryWithTsError)) {
-                const fb = await attemptWithoutTimestampsFallback(retryAsCreate);
-                if (fb.ok) return;
-                const extraTags = fb.attempted ? ['noTs=denied'] : [];
-                const diag = await buildWriteDiagnosticTag(docRef, lastAttemptPayload, lastAttemptIsCreate, uid, extraTags);
-                retryWithTsError.syncDiagnostic = diag;
-                console.error('Firestore Write Diagnostic:', diag);
-                logStructuredFirestoreError(retryWithTsError, OperationType.WRITE, pathForWrite);
+                const recovered = await handlePermissionDeniedExhausted(retryWithTsError, retryAsCreate);
+                if (recovered) return;
               }
               throw retryWithTsError;
             }
@@ -972,13 +1033,8 @@ export default function App() {
         }
 
         if (isPermissionDeniedError(firstError)) {
-          const fb = await attemptWithoutTimestampsFallback(initialIsCreate);
-          if (fb.ok) return;
-          const extraTags = fb.attempted ? ['noTs=denied'] : [];
-          const diag = await buildWriteDiagnosticTag(docRef, lastAttemptPayload, lastAttemptIsCreate, uid, extraTags);
-          firstError.syncDiagnostic = diag;
-          console.error('Firestore Write Diagnostic:', diag);
-          logStructuredFirestoreError(firstError, OperationType.WRITE, pathForWrite);
+          const recovered = await handlePermissionDeniedExhausted(firstError, initialIsCreate);
+          if (recovered) return;
         }
         throw firstError;
       }
