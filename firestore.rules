@@ -50,64 +50,76 @@ service cloud.firestore {
       );
     }
 
+    function isValidVaultStringsA(v) {
+      return (!('fullName' in v) || (v.fullName is string && v.fullName.size() <= 200)) &&
+        (!('nationality' in v) || (v.nationality is string && v.nationality.size() <= 120)) &&
+        (!('residenceCountry' in v) || (v.residenceCountry is string && v.residenceCountry.size() <= 120)) &&
+        (!('currentStudyCountry' in v) || (v.currentStudyCountry is string && v.currentStudyCountry.size() <= 120)) &&
+        (!('highestQualification' in v) || (v.highestQualification is string && v.highestQualification.size() <= 200)) &&
+        (!('currentDegreeLevel' in v) || (v.currentDegreeLevel is string && v.currentDegreeLevel.size() <= 80)) &&
+        (!('academicDiscipline' in v) || (v.academicDiscipline is string && v.academicDiscipline.size() <= 200)) &&
+        (!('currentInstitution' in v) || (v.currentInstitution is string && v.currentInstitution.size() <= 300)) &&
+        (!('graduationYear' in v) || (v.graduationYear is string && v.graduationYear.size() <= 40)) &&
+        (!('cgpa' in v) || (v.cgpa is string && v.cgpa.size() <= 60)) &&
+        (!('targetDegree' in v) || (v.targetDegree is string && v.targetDegree.size() <= 120)) &&
+        (!('englishTestType' in v) || (v.englishTestType is string && v.englishTestType.size() <= 80));
+    }
+
+    function isValidVaultStringsB(v) {
+      return (!('englishScore' in v) || (v.englishScore is string && v.englishScore.size() <= 80)) &&
+        (!('standardizedTestType' in v) || (v.standardizedTestType is string && v.standardizedTestType.size() <= 80)) &&
+        (!('standardizedScore' in v) || (v.standardizedScore is string && v.standardizedScore.size() <= 80)) &&
+        (!('preferredDestinations' in v) || (v.preferredDestinations is string && v.preferredDestinations.size() <= 1000)) &&
+        (!('fundingPreference' in v) || (v.fundingPreference is string && v.fundingPreference.size() <= 200)) &&
+        (!('ongoingResearch' in v) || (v.ongoingResearch is string && v.ongoingResearch.size() <= 4000)) &&
+        (!('cvText' in v) || (v.cvText is string && v.cvText.size() <= 100000)) &&
+        (!('sopText' in v) || (v.sopText is string && v.sopText.size() <= 50000)) &&
+        (!('proposalText' in v) || (v.proposalText is string && v.proposalText.size() <= 50000)) &&
+        (!('googleScholar' in v) || (v.googleScholar is string && v.googleScholar.size() <= 500)) &&
+        (!('github' in v) || (v.github is string && v.github.size() <= 500)) &&
+        (!('customLinks' in v) || (v.customLinks is list && v.customLinks.size() <= 30));
+    }
+
+    function isValidVaultMap(v) {
+      let allowedKeys = [
+        'fullName', 'nationality', 'residenceCountry', 'currentStudyCountry',
+        'highestQualification', 'currentDegreeLevel', 'academicDiscipline',
+        'currentInstitution', 'graduationYear', 'cgpa', 'targetDegree',
+        'englishTestType', 'englishScore', 'standardizedTestType', 'standardizedScore',
+        'preferredDestinations', 'fundingPreference', 'ongoingResearch',
+        'cvText', 'sopText', 'proposalText', 'googleScholar', 'github', 'customLinks'
+      ].toSet();
+      return v is map &&
+        v.size() <= 24 &&
+        v.keys().toSet().hasOnly(allowedKeys) &&
+        isValidVaultStringsA(v) &&
+        isValidVaultStringsB(v);
+    }
+
     function isValidVaultData(data) {
-      return !('vaultData' in data) || (
-        data.vaultData is map &&
-        data.vaultData.keys().size() <= 40 &&
-        data.vaultData.keys().hasOnly([
-          'fullName', 'nationality', 'residenceCountry', 'currentStudyCountry',
-          'highestQualification', 'currentDegreeLevel', 'academicDiscipline',
-          'currentInstitution', 'graduationYear', 'cgpa', 'targetDegree',
-          'englishTestType', 'englishScore', 'standardizedTestType', 'standardizedScore',
-          'preferredDestinations', 'fundingPreference', 'ongoingResearch',
-          'cvText', 'sopText', 'proposalText', 'googleScholar', 'github', 'customLinks'
-        ]) &&
-        isOptionalString(data.vaultData, 'fullName', 200) &&
-        isOptionalString(data.vaultData, 'nationality', 120) &&
-        isOptionalString(data.vaultData, 'residenceCountry', 120) &&
-        isOptionalString(data.vaultData, 'currentStudyCountry', 120) &&
-        isOptionalString(data.vaultData, 'highestQualification', 200) &&
-        isOptionalString(data.vaultData, 'currentDegreeLevel', 80) &&
-        isOptionalString(data.vaultData, 'academicDiscipline', 200) &&
-        isOptionalString(data.vaultData, 'currentInstitution', 300) &&
-        isOptionalString(data.vaultData, 'graduationYear', 40) &&
-        isOptionalString(data.vaultData, 'cgpa', 60) &&
-        isOptionalString(data.vaultData, 'targetDegree', 120) &&
-        isOptionalString(data.vaultData, 'englishTestType', 80) &&
-        isOptionalString(data.vaultData, 'englishScore', 80) &&
-        isOptionalString(data.vaultData, 'standardizedTestType', 80) &&
-        isOptionalString(data.vaultData, 'standardizedScore', 80) &&
-        isOptionalString(data.vaultData, 'preferredDestinations', 1000) &&
-        isOptionalString(data.vaultData, 'fundingPreference', 200) &&
-        isOptionalString(data.vaultData, 'ongoingResearch', 4000) &&
-        isOptionalString(data.vaultData, 'cvText', 100000) &&
-        isOptionalString(data.vaultData, 'sopText', 50000) &&
-        isOptionalString(data.vaultData, 'proposalText', 50000) &&
-        isOptionalString(data.vaultData, 'googleScholar', 500) &&
-        isOptionalString(data.vaultData, 'github', 500) &&
-        (!('customLinks' in data.vaultData) || (data.vaultData.customLinks is list && data.vaultData.customLinks.size() <= 30))
-      );
+      return !('vaultData' in data) || isValidVaultMap(data.vaultData);
     }
 
     function isValidUserWorkspace(data) {
-      return data.keys().hasOnly([
+      let allowedKeys = [
         'email', 'tier', 'drafts_used_this_week',
         'professors', 'targetUniversities', 'targetCountries',
         'scholarships', 'vaultData', 'drafts',
         'lastSync', 'createdAt', 'updatedAt'
-      ]) &&
-      isOptionalString(data, 'email', 254) &&
-      (!('tier' in data) || data.tier in ['free', 'pro']) &&
-      isOptionalNumber(data, 'drafts_used_this_week', 0) &&
-      isOptionalBoundedList(data, 'professors', 500) &&
-      isOptionalBoundedList(data, 'targetUniversities', 500) &&
-      isOptionalBoundedList(data, 'targetCountries', 200) &&
-      isOptionalBoundedList(data, 'scholarships', 500) &&
-      isValidVaultData(data) &&
-      (!('drafts' in data) || (data.drafts is map && data.drafts.keys().size() <= 500)) &&
-      isOptionalNumber(data, 'lastSync', 0) &&
-      (!('createdAt' in data) || data.createdAt is timestamp) &&
-      (!('updatedAt' in data) || data.updatedAt is timestamp);
+      ].toSet();
+      return data.keys().toSet().hasOnly(allowedKeys) &&
+        isOptionalString(data, 'email', 254) &&
+        (!('tier' in data) || data.tier in ['free', 'pro']) &&
+        isOptionalNumber(data, 'drafts_used_this_week', 0) &&
+        isOptionalBoundedList(data, 'professors', 500) &&
+        isOptionalBoundedList(data, 'targetUniversities', 500) &&
+        isOptionalBoundedList(data, 'targetCountries', 200) &&
+        isOptionalBoundedList(data, 'scholarships', 500) &&
+        isValidVaultData(data) &&
+        (!('drafts' in data) || (data.drafts is map && data.drafts.size() <= 500)) &&
+        isOptionalNumber(data, 'lastSync', 0) &&
+        (!('createdAt' in data) || data.createdAt is timestamp) &&
+        (!('updatedAt' in data) || data.updatedAt is timestamp);
     }
 
     function isValidWorkspaceCreate(data) {
@@ -119,11 +131,19 @@ service cloud.firestore {
         (!('updatedAt' in data) || data.updatedAt == request.time);
     }
 
-    function hasImmutableAccountFields() {
-      return (!('tier' in existing()) || incoming().tier == existing().tier) &&
-        (!('drafts_used_this_week' in existing()) || incoming().drafts_used_this_week == existing().drafts_used_this_week) &&
-        (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt) &&
-        (!('updatedAt' in incoming()) || incoming().updatedAt == request.time);
+    function hasImmutableAccountFields(inc, ext) {
+      return (!('tier' in ext) || inc.tier == ext.tier) &&
+        (!('drafts_used_this_week' in ext) || inc.drafts_used_this_week == ext.drafts_used_this_week) &&
+        (!('createdAt' in ext) || inc.createdAt == ext.createdAt) &&
+        (!('updatedAt' in inc) || inc.updatedAt == request.time);
+    }
+
+    function isAllowedWorkspaceUpdate(inc, ext) {
+      return hasImmutableAccountFields(inc, ext) &&
+        inc.diff(ext).affectedKeys().hasOnly([
+          'email', 'professors', 'targetUniversities', 'targetCountries',
+          'scholarships', 'vaultData', 'drafts', 'lastSync', 'updatedAt'
+        ]);
     }
 
     // ===============================================================
@@ -143,15 +163,7 @@ service cloud.firestore {
         && isVerified()
         && isValidId(userId)
         && isValidUserWorkspace(incoming())
-        && (
-          (
-            hasImmutableAccountFields() &&
-            incoming().diff(existing()).affectedKeys().hasOnly([
-              'email', 'professors', 'targetUniversities', 'targetCountries',
-              'scholarships', 'vaultData', 'drafts', 'lastSync', 'updatedAt'
-            ])
-          )
-        );
+        && isAllowedWorkspaceUpdate(incoming(), existing());
 
       allow delete: if false;
     }
