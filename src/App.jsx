@@ -747,6 +747,7 @@ export default function App() {
   const loadSeqRef = useRef(0);
   const writeChainRef = useRef(Promise.resolve());
   const skipNextAutoSaveRef = useRef(false);
+  const useServerTimestampsRef = useRef(true);
   const [vaultSaveNotice, setVaultSaveNotice] = useState(null);
   const [lastSyncedAt, setLastSyncedAt] = useState(() => {
     if (isFirebaseConfigured) return null;
@@ -778,13 +779,14 @@ export default function App() {
     databaseId: firestoreDatabaseId,
   };
 
-  const buildFirestorePayload = useCallback((workspace, userEmail, isCreate, syncTimestamp) => (
+  const buildFirestorePayload = useCallback((workspace, userEmail, isCreate, syncTimestamp, includeServerTimestamps = true) => (
     buildWorkspaceWritePayload({
       workspace,
       userEmail,
       isCreate,
       syncTimestamp,
-      serverTimestampValue: serverTimestamp(),
+      serverTimestampValue: includeServerTimestamps ? serverTimestamp() : undefined,
+      includeServerTimestamps,
       sanitizeVault: sanitizeVaultForFirestore,
       stripUndefined: stripUndefinedDeep,
     })
@@ -849,7 +851,7 @@ export default function App() {
     }
   }, []);
 
-  const buildWriteDiagnosticTag = useCallback(async (docRef, payload, isCreateAttempt, targetUid) => {
+  const buildWriteDiagnosticTag = useCallback(async (docRef, payload, isCreateAttempt, targetUid, extraTags = []) => {
     const activeUser = auth?.currentUser;
     let claimVerified = 'missing';
     const providers = Array.isArray(activeUser?.providerData)
@@ -881,6 +883,8 @@ export default function App() {
       profileVerified: Boolean(activeUser?.emailVerified),
       claimVerified,
       providers,
+      databaseId: firestoreDatabaseId,
+      extraTags,
     });
   }, []);
 
@@ -901,8 +905,8 @@ export default function App() {
       let lastAttemptPayload = null;
       let lastAttemptIsCreate = !cloudDocExistsRef.current;
 
-      const attemptWrite = async (isCreateAttempt) => {
-        const firestorePayload = buildFirestorePayload(workspace, userEmail, isCreateAttempt, syncTimestamp);
+      const attemptWrite = async (isCreateAttempt, includeServerTimestamps = useServerTimestampsRef.current) => {
+        const firestorePayload = buildFirestorePayload(workspace, userEmail, isCreateAttempt, syncTimestamp, includeServerTimestamps);
         lastAttemptPayload = firestorePayload;
         lastAttemptIsCreate = isCreateAttempt;
         if (isCreateAttempt) {
@@ -911,6 +915,18 @@ export default function App() {
           await setDoc(docRef, firestorePayload, { merge: true });
         }
         cloudDocExistsRef.current = true;
+      };
+
+      const attemptWithoutTimestampsFallback = async (isCreateAttempt) => {
+        if (!useServerTimestampsRef.current) return { attempted: false, ok: false };
+        try {
+          await attemptWrite(isCreateAttempt, false);
+          useServerTimestampsRef.current = false;
+          console.warn('Firestore write succeeded without optional serverTimestamp fields; disabling serverTimestamp sentinels for this session.');
+          return { attempted: true, ok: true };
+        } catch (fallbackError) {
+          return { attempted: true, ok: false, error: fallbackError };
+        }
       };
 
       const initialIsCreate = !cloudDocExistsRef.current;
@@ -929,10 +945,23 @@ export default function App() {
                 retryAsCreate = false;
               }
             }
-            await attemptWrite(retryAsCreate);
-            return;
+            try {
+              await attemptWrite(retryAsCreate);
+              return;
+            } catch (retryWithTsError) {
+              if (isPermissionDeniedError(retryWithTsError)) {
+                const fb = await attemptWithoutTimestampsFallback(retryAsCreate);
+                if (fb.ok) return;
+                const extraTags = fb.attempted ? ['noTs=denied'] : [];
+                const diag = await buildWriteDiagnosticTag(docRef, lastAttemptPayload, lastAttemptIsCreate, uid, extraTags);
+                retryWithTsError.syncDiagnostic = diag;
+                console.error('Firestore Write Diagnostic:', diag);
+                logStructuredFirestoreError(retryWithTsError, OperationType.WRITE, pathForWrite);
+              }
+              throw retryWithTsError;
+            }
           } catch (retryError) {
-            if (isPermissionDeniedError(retryError)) {
+            if (isPermissionDeniedError(retryError) && !retryError.syncDiagnostic) {
               const diag = await buildWriteDiagnosticTag(docRef, lastAttemptPayload, lastAttemptIsCreate, uid);
               retryError.syncDiagnostic = diag;
               console.error('Firestore Write Diagnostic:', diag);
@@ -943,7 +972,10 @@ export default function App() {
         }
 
         if (isPermissionDeniedError(firstError)) {
-          const diag = await buildWriteDiagnosticTag(docRef, lastAttemptPayload, lastAttemptIsCreate, uid);
+          const fb = await attemptWithoutTimestampsFallback(initialIsCreate);
+          if (fb.ok) return;
+          const extraTags = fb.attempted ? ['noTs=denied'] : [];
+          const diag = await buildWriteDiagnosticTag(docRef, lastAttemptPayload, lastAttemptIsCreate, uid, extraTags);
           firstError.syncDiagnostic = diag;
           console.error('Firestore Write Diagnostic:', diag);
           logStructuredFirestoreError(firstError, OperationType.WRITE, pathForWrite);

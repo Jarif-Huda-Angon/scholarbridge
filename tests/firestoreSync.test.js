@@ -181,3 +181,32 @@ test('inspectWorkspaceWritePayload flags exact rule mismatches without exposing 
   assert.match(badTag, /extraVaultKeys=bogus/);
   assert.match(badTag, /extraExistingKeys=legacyField/);
 });
+
+test('buildWorkspaceWritePayload omits optional serverTimestamp fields when requested', () => {
+  const payload = buildWorkspaceWritePayload({
+    workspace: { professors: [{ id: 'p1' }], vaultData: { fullName: 'Ada' }, drafts: {} },
+    userEmail: 'ada@example.com',
+    isCreate: true,
+    syncTimestamp: 1700000000000,
+    serverTimestampValue: undefined,
+    includeServerTimestamps: false,
+  });
+  assert.equal('createdAt' in payload, false);
+  assert.equal('updatedAt' in payload, false);
+  assert.equal(payload.tier, 'free');
+  assert.equal(payload.drafts_used_this_week, 0);
+  const tag = inspectWorkspaceWritePayload({
+    payload,
+    isCreate: true,
+    targetUid: 'u123',
+    authUid: 'u123',
+    profileVerified: true,
+    claimVerified: true,
+    providers: ['password'],
+    databaseId: 'test-db',
+    extraTags: ['noTs=denied'],
+  });
+  assert.match(tag, /ts=none/);
+  assert.match(tag, /db=test-db/);
+  assert.match(tag, /noTs=denied/);
+});

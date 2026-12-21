@@ -153,13 +153,14 @@ export function buildWorkspaceWritePayload({
   isCreate = false,
   syncTimestamp = Date.now(),
   serverTimestampValue,
+  includeServerTimestamps = true,
   sanitizeVault,
   stripUndefined,
 }) {
   const safeStrip = typeof stripUndefined === 'function' ? stripUndefined : (v) => v;
   const safeVault = typeof sanitizeVault === 'function' ? sanitizeVault(workspace.vaultData) : (workspace.vaultData || {});
 
-  const payload = safeStrip({
+  const base = {
     email: String(userEmail || '').slice(0, 254),
     professors: Array.isArray(workspace.professors) ? workspace.professors.slice(0, 500) : [],
     targetUniversities: Array.isArray(workspace.targetUniversities) ? workspace.targetUniversities.slice(0, 500) : [],
@@ -168,13 +169,20 @@ export function buildWorkspaceWritePayload({
     vaultData: safeVault,
     drafts: workspace.drafts && typeof workspace.drafts === 'object' ? workspace.drafts : {},
     lastSync: syncTimestamp,
-    updatedAt: serverTimestampValue,
-  });
+  };
+
+  if (includeServerTimestamps && serverTimestampValue !== undefined) {
+    base.updatedAt = serverTimestampValue;
+  }
+
+  const payload = safeStrip(base);
 
   if (isCreate) {
     payload.tier = 'free';
     payload.drafts_used_this_week = 0;
-    payload.createdAt = serverTimestampValue;
+    if (includeServerTimestamps && serverTimestampValue !== undefined) {
+      payload.createdAt = serverTimestampValue;
+    }
   }
 
   return payload;
@@ -239,6 +247,8 @@ export function inspectWorkspaceWritePayload({
   profileVerified = false,
   claimVerified = 'unknown',
   providers = [],
+  databaseId = '',
+  extraTags = [],
 } = {}) {
   const issues = [];
   const docExists = Boolean(existingData && typeof existingData === 'object');
@@ -344,13 +354,18 @@ export function inspectWorkspaceWritePayload({
   }
 
   const providerTag = Array.isArray(providers) && providers.length > 0 ? providers.join(',') : 'none';
-  return [
+  const tsFields = ['createdAt', 'updatedAt'].filter((k) => k in payload);
+  const parts = [
     `op=${isCreate ? 'create' : 'update'}`,
     `docExists=${docExists}`,
     `profileVerified=${Boolean(profileVerified)}`,
     `claimVerified=${String(claimVerified)}`,
     `provider=${providerTag}`,
     `keys=${payloadKeys.length}`,
+    `ts=${tsFields.length > 0 ? tsFields.join('+') : 'none'}`,
     `issues=${issues.length > 0 ? issues.join(';') : 'none'}`,
-  ].join(' | ');
+  ];
+  if (databaseId) parts.push(`db=${databaseId}`);
+  if (Array.isArray(extraTags) && extraTags.length > 0) parts.push(...extraTags);
+  return parts.join(' | ');
 }
