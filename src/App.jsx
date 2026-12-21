@@ -19,7 +19,7 @@ import {
   sendEmailVerification,
   signOut,
 } from 'firebase/auth';
-import { doc, getDoc, setDoc, serverTimestamp } from 'firebase/firestore';
+import { doc, getDoc, setDoc, updateDoc, serverTimestamp } from 'firebase/firestore';
 import {
   auth,
   db,
@@ -929,6 +929,118 @@ export default function App() {
         }
       };
 
+      const probeAndMergeFields = async (mergePayload, extraTags) => {
+        let existingSnapshotData = null;
+        try {
+          const snap = await getDoc(docRef);
+          if (snap.exists()) existingSnapshotData = snap.data() || {};
+        } catch {
+          existingSnapshotData = null;
+        }
+
+        // 1. Check whether a minimal single-field update is allowed at all
+        let emailOk = false;
+        try {
+          await setDoc(docRef, { email: mergePayload.email }, { merge: true });
+          emailOk = true;
+          extraTags.push('updEmail=ok');
+        } catch (emailErr) {
+          extraTags.push(`updEmail=${emailErr?.code || 'denied'}`);
+          let updDocOk = false;
+          try {
+            await updateDoc(docRef, { lastSync: mergePayload.lastSync });
+            updDocOk = true;
+            extraTags.push('updDoc=ok');
+          } catch (updDocErr) {
+            extraTags.push(`updDoc=${updDocErr?.code || 'denied'}`);
+          }
+          if (existingSnapshotData) {
+            const summary = Object.keys(existingSnapshotData).sort().map((k) => {
+              const v = existingSnapshotData[k];
+              if (v === null) return `${k}:null`;
+              if (Array.isArray(v)) return `${k}:arr(${v.length})`;
+              return `${k}:${typeof v}`;
+            }).join(',');
+            extraTags.push(`existing=[${summary}]`);
+          }
+          if (!updDocOk) {
+            // Minimal update itself is denied; skip per-field spam
+            return { ok: false, extraTags };
+          }
+        }
+
+        // 2. Isolate which exact optional field(s) fail firestore.rules
+        const failedFields = [];
+        const fieldOrder = [
+          'lastSync',
+          'drafts',
+          'targetCountries',
+          'targetUniversities',
+          'professors',
+          'scholarships',
+          'vaultData',
+        ];
+        for (const fieldKey of fieldOrder) {
+          if (!(fieldKey in mergePayload)) continue;
+          try {
+            await setDoc(docRef, { [fieldKey]: mergePayload[fieldKey] }, { merge: true });
+          } catch (fieldErr) {
+            failedFields.push(`${fieldKey}(${fieldErr?.code || 'denied'})`);
+            const val = mergePayload[fieldKey];
+            const existingVal = existingSnapshotData?.[fieldKey];
+            if (fieldKey === 'vaultData' && val && typeof val === 'object' && !Array.isArray(val)) {
+              const badVaultKeys = [];
+              for (const vk of Object.keys(val)) {
+                try {
+                  await setDoc(docRef, { vaultData: { [vk]: val[vk] } }, { merge: true });
+                } catch (vkErr) {
+                  const v = val[vk];
+                  const shape = Array.isArray(v) ? `arr${v.length}` : typeof v === 'string' ? `s${v.length}` : typeof v;
+                  badVaultKeys.push(`${vk}:${shape}(${vkErr?.code || 'denied'})`);
+                }
+              }
+              if (badVaultKeys.length > 0) {
+                extraTags.push(`badVault=${badVaultKeys.join(',')}`);
+              } else {
+                extraTags.push('badVault=none');
+              }
+            } else if (Array.isArray(val)) {
+              extraTags.push(`${fieldKey}Len=${val.length}`);
+              const existingEmpty = !Array.isArray(existingVal) || existingVal.length === 0;
+              if (existingEmpty) {
+                try {
+                  await setDoc(docRef, { [fieldKey]: [] }, { merge: true });
+                  extraTags.push(`${fieldKey}Empty=ok`);
+                } catch (emptyErr) {
+                  extraTags.push(`${fieldKey}Empty=${emptyErr?.code || 'denied'}`);
+                }
+              }
+            } else if (fieldKey === 'drafts' && val && typeof val === 'object') {
+              extraTags.push(`draftsLen=${Object.keys(val).length}`);
+              const existingEmpty = !existingVal || typeof existingVal !== 'object' || Object.keys(existingVal).length === 0;
+              if (existingEmpty) {
+                try {
+                  await setDoc(docRef, { drafts: {} }, { merge: true });
+                  extraTags.push('draftsEmpty=ok');
+                } catch (emptyErr) {
+                  extraTags.push(`draftsEmpty=${emptyErr?.code || 'denied'}`);
+                }
+              }
+            }
+          }
+        }
+
+        if (failedFields.length === 0 && emailOk) {
+          useServerTimestampsRef.current = false;
+          console.warn('Firestore full merge was denied, but every field succeeded individually; marking sync saved.');
+          return { ok: true, extraTags };
+        }
+        if (failedFields.length > 0) {
+          extraTags.push(`badFields=${failedFields.join(',')}`);
+        }
+        return { ok: false, extraTags };
+      };
+
       const attemptMinimalCreateAndMerge = async () => {
         const extraTags = [];
         try {
@@ -951,31 +1063,7 @@ export default function App() {
           useServerTimestampsRef.current = false;
           return { ok: true, extraTags };
         } catch {
-          // Isolate which exact optional field(s) fail firestore.rules
-          const failedFields = [];
-          const fieldOrder = [
-            'lastSync',
-            'drafts',
-            'targetCountries',
-            'targetUniversities',
-            'professors',
-            'scholarships',
-            'vaultData',
-          ];
-          for (const fieldKey of fieldOrder) {
-            if (!(fieldKey in mergePayload)) continue;
-            try {
-              await setDoc(docRef, { [fieldKey]: mergePayload[fieldKey] }, { merge: true });
-            } catch (fieldErr) {
-              failedFields.push(`${fieldKey}(${fieldErr?.code || 'denied'})`);
-            }
-          }
-          if (failedFields.length === 0) {
-            useServerTimestampsRef.current = false;
-            return { ok: true, extraTags };
-          }
-          extraTags.push(`badFields=${failedFields.join(',')}`);
-          return { ok: false, extraTags };
+          return probeAndMergeFields(mergePayload, extraTags);
         }
       };
 
@@ -987,6 +1075,10 @@ export default function App() {
           const minRes = await attemptMinimalCreateAndMerge();
           if (minRes.ok) return true;
           extraTags.push(...minRes.extraTags);
+        } else if (cloudDocExistsRef.current) {
+          const mergePayload = buildFirestorePayload(workspace, userEmail, false, syncTimestamp, false);
+          const probeRes = await probeAndMergeFields(mergePayload, extraTags);
+          if (probeRes.ok) return true;
         }
         const diag = await buildWriteDiagnosticTag(docRef, lastAttemptPayload, lastAttemptIsCreate, uid, extraTags);
         errObj.syncDiagnostic = diag;
