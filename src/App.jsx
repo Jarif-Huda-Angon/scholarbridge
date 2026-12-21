@@ -24,10 +24,19 @@ import {
   auth,
   db,
   isFirebaseConfigured,
+  firebaseProjectId,
+  firestoreDatabaseId,
   OperationType,
   handleFirestoreError,
   isPermissionDeniedError,
+  getApiAuthHeaders,
 } from './firebase';
+import {
+  buildWorkspaceWritePayload,
+  formatWorkspaceSyncError,
+  isTokenEmailVerifiedMismatch,
+  shouldRetryWithTokenRefresh,
+} from './utils/firestoreSync';
 import LandingScreen from './LandingScreen';
 import ScholarshipWorkspace from './components/ScholarshipWorkspace';
 import CommandDashboard from './components/CommandDashboard';
@@ -155,22 +164,20 @@ const getLocalUsers = () => {
   }
 };
 
-// --- SECURE API ENGINE (Routed to Express /api/generate) ---
+// --- SECURE API ENGINE (Routed to Express /api/generate with Firebase ID Token) ---
 const fetchFromGemini = async (prompt, systemPrompt = "You are a helpful AI.") => {
-  const user = isFirebaseConfigured ? auth?.currentUser : getStoredLocalUser();
-
-  if (!user) {
-    return "Error: User not authenticated. Please log in again.";
+  if (!isFirebaseConfigured || !auth?.currentUser) {
+    return "Error: Cloud sign-in required. Please sign in with Google to use AI features.";
   }
 
   try {
+    const headers = await getApiAuthHeaders();
     const response = await fetch('/api/generate', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers,
       body: JSON.stringify({
         prompt,
         systemPrompt,
-        uid: user.uid
       })
     });
 
@@ -735,6 +742,9 @@ export default function App() {
   const [isEmailVerified, setIsEmailVerified] = useState(true);
   const loadedUidRef = useRef(isFirebaseConfigured ? null : getStoredLocalUser()?.uid || null);
   const cloudDocExistsRef = useRef(false);
+  const loadSeqRef = useRef(0);
+  const writeChainRef = useRef(Promise.resolve());
+  const skipNextAutoSaveRef = useRef(false);
   const [vaultSaveNotice, setVaultSaveNotice] = useState(null);
   const [lastSyncedAt, setLastSyncedAt] = useState(() => {
     if (isFirebaseConfigured) return null;
@@ -761,25 +771,22 @@ export default function App() {
   // CLOUD SYNC LOGIC (Firestore)
   // ==========================================
 
-  const buildFirestorePayload = useCallback((workspace, userEmail, isCreate, syncTimestamp) => {
-    const cleanPayload = stripUndefinedDeep({
-      email: String(userEmail || '').slice(0, 254),
-      professors: Array.isArray(workspace.professors) ? workspace.professors.slice(0, 500) : [],
-      targetUniversities: Array.isArray(workspace.targetUniversities) ? workspace.targetUniversities.slice(0, 500) : [],
-      targetCountries: Array.isArray(workspace.targetCountries) ? workspace.targetCountries.slice(0, 200) : [],
-      scholarships: Array.isArray(workspace.scholarships) ? workspace.scholarships.slice(0, 500) : [],
-      vaultData: sanitizeVaultForFirestore(workspace.vaultData),
-      drafts: workspace.drafts && typeof workspace.drafts === 'object' ? workspace.drafts : {},
-      lastSync: syncTimestamp,
-      updatedAt: serverTimestamp(),
-    });
-    if (isCreate) {
-      cleanPayload.tier = 'free';
-      cleanPayload.drafts_used_this_week = 0;
-      cleanPayload.createdAt = serverTimestamp();
-    }
-    return cleanPayload;
-  }, []);
+  const syncErrorContext = {
+    projectId: firebaseProjectId,
+    databaseId: firestoreDatabaseId,
+  };
+
+  const buildFirestorePayload = useCallback((workspace, userEmail, isCreate, syncTimestamp) => (
+    buildWorkspaceWritePayload({
+      workspace,
+      userEmail,
+      isCreate,
+      syncTimestamp,
+      serverTimestampValue: serverTimestamp(),
+      sanitizeVault: sanitizeVaultForFirestore,
+      stripUndefined: stripUndefinedDeep,
+    })
+  ), []);
 
   const checkPayloadSizeOk = (workspace) => {
     try {
@@ -790,99 +797,223 @@ export default function App() {
     }
   };
 
-  const writeWorkspaceToCloud = useCallback(async (uid, userEmail, workspace, syncTimestamp) => {
-    const pathForWrite = `users/${uid}`;
-    if (!checkPayloadSizeOk(workspace)) {
-      throw new Error('Your workspace data exceeds the 900 KB cloud limit. Please shorten very long pasted CV/SOP text.');
+  const ensureFreshVerifiedToken = useCallback(async (firebaseUser, forceRefresh = false) => {
+    const activeUser = auth?.currentUser || firebaseUser;
+    if (!activeUser || typeof activeUser.getIdToken !== 'function') {
+      return Boolean(activeUser?.emailVerified);
     }
-    const isCreate = !cloudDocExistsRef.current;
-    const firestorePayload = buildFirestorePayload(workspace, userEmail, isCreate, syncTimestamp);
-    try {
-      await setDoc(doc(db, 'users', uid), firestorePayload, { merge: true });
-      cloudDocExistsRef.current = true;
-    } catch (error) {
-      if (isPermissionDeniedError(error)) {
-        handleFirestoreError(error, OperationType.WRITE, pathForWrite);
-      }
-      throw error;
-    }
-  }, [buildFirestorePayload]);
 
-  const loadWorkspaceData = useCallback(async (uid, userEmail = '', firebaseUser = null) => {
+    if (forceRefresh) {
+      if (typeof activeUser.reload === 'function') {
+        try {
+          await activeUser.reload();
+        } catch {
+          // Ignore transient reload errors and proceed to token refresh
+        }
+      }
+      await activeUser.getIdToken(true);
+    }
+
+    let tokenResult = null;
+    if (typeof activeUser.getIdTokenResult === 'function') {
+      try {
+        tokenResult = await activeUser.getIdTokenResult(false);
+      } catch {
+        tokenResult = null;
+      }
+    }
+
+    if (isTokenEmailVerifiedMismatch(activeUser.emailVerified, tokenResult?.claims)) {
+      await activeUser.getIdToken(true);
+      if (typeof activeUser.getIdTokenResult === 'function') {
+        try {
+          tokenResult = await activeUser.getIdTokenResult(false);
+        } catch {
+          tokenResult = null;
+        }
+      }
+    }
+
+    return Boolean(
+      tokenResult?.claims?.email_verified ?? activeUser.emailVerified
+    );
+  }, []);
+
+  const logStructuredFirestoreError = useCallback((error, operationType, path) => {
+    try {
+      handleFirestoreError(error, operationType, path);
+    } catch {
+      // Structured JSON diagnostic already logged to console
+    }
+  }, []);
+
+  const writeWorkspaceToCloud = useCallback((uid, userEmail, workspace, syncTimestamp, options = {}) => {
+    const runWrite = async () => {
+      const pathForWrite = `users/${uid}`;
+      if (!checkPayloadSizeOk(workspace)) {
+        const sizeErr = new Error('Your workspace data exceeds the 900 KB cloud limit. Please shorten very long pasted CV/SOP text.');
+        sizeErr.code = 'payload-too-large';
+        throw sizeErr;
+      }
+
+      const docRef = doc(db, 'users', uid);
+      if (options.forceTokenRefresh && auth?.currentUser) {
+        await ensureFreshVerifiedToken(auth.currentUser, true);
+      }
+
+      const attemptWrite = async (isCreateAttempt) => {
+        const firestorePayload = buildFirestorePayload(workspace, userEmail, isCreateAttempt, syncTimestamp);
+        if (isCreateAttempt) {
+          await setDoc(docRef, firestorePayload);
+        } else {
+          await setDoc(docRef, firestorePayload, { merge: true });
+        }
+        cloudDocExistsRef.current = true;
+      };
+
+      const initialIsCreate = !cloudDocExistsRef.current;
+      try {
+        await attemptWrite(initialIsCreate);
+      } catch (firstError) {
+        if (shouldRetryWithTokenRefresh(firstError) && auth?.currentUser) {
+          try {
+            await ensureFreshVerifiedToken(auth.currentUser, true);
+            let retryAsCreate = initialIsCreate;
+            if (initialIsCreate) {
+              // Guard against a concurrent create by another tab or backend quota init
+              const latestSnap = await getDoc(docRef);
+              if (latestSnap.exists()) {
+                cloudDocExistsRef.current = true;
+                retryAsCreate = false;
+              }
+            }
+            await attemptWrite(retryAsCreate);
+            return;
+          } catch (retryError) {
+            if (isPermissionDeniedError(retryError)) {
+              logStructuredFirestoreError(retryError, OperationType.WRITE, pathForWrite);
+            }
+            throw retryError;
+          }
+        }
+
+        if (isPermissionDeniedError(firstError)) {
+          logStructuredFirestoreError(firstError, OperationType.WRITE, pathForWrite);
+        }
+        throw firstError;
+      }
+    };
+
+    const next = writeChainRef.current.catch(() => {}).then(runWrite);
+    writeChainRef.current = next;
+    return next;
+  }, [buildFirestorePayload, ensureFreshVerifiedToken, logStructuredFirestoreError]);
+
+  const loadWorkspaceData = useCallback(async (uid, userEmail = '', firebaseUser = null, options = {}) => {
+    const seq = ++loadSeqRef.current;
     setLoadError('');
     setIsWorkspaceLoaded(false);
     loadedUidRef.current = null;
+    skipNextAutoSaveRef.current = false;
 
     if (isFirebaseConfigured && db) {
       setSyncState('loading');
-      const verified = Boolean(firebaseUser?.emailVerified ?? auth?.currentUser?.emailVerified);
-      setIsEmailVerified(verified);
+      const activeUser = auth?.currentUser || firebaseUser;
+      const verifiedProfile = Boolean(activeUser?.emailVerified);
+      let tokenVerified = verifiedProfile;
+
+      if (activeUser && (verifiedProfile || options.forceTokenRefresh)) {
+        try {
+          tokenVerified = await ensureFreshVerifiedToken(activeUser, Boolean(options.forceTokenRefresh));
+        } catch {
+          tokenVerified = verifiedProfile;
+        }
+      }
+      if (seq !== loadSeqRef.current) return;
+      setIsEmailVerified(tokenVerified);
 
       const pathForGet = `users/${uid}`;
+      const docRef = doc(db, 'users', uid);
+      let docSnap = null;
+
+      // Phase 1: Read cloud document (isolated from initial write errors)
       try {
-        const docRef = doc(db, 'users', uid);
-        const docSnap = await getDoc(docRef);
-        const localMigration = findLocalWorkspaceForMigration(userEmail, uid);
-
-        if (docSnap.exists()) {
-          cloudDocExistsRef.current = true;
-          const data = docSnap.data();
-          const cloudHasData = hasMeaningfulWorkspaceData(data);
-          const source = (!cloudHasData && localMigration) ? localMigration : data;
-          const shouldMigrateLocal = Boolean(!cloudHasData && localMigration);
-
-          const nextProfs = Array.isArray(source.professors) ? source.professors : initialProfessors;
-          const nextUnis = Array.isArray(source.targetUniversities) ? source.targetUniversities : initialUniversities;
-          const nextCountries = Array.isArray(source.targetCountries) ? source.targetCountries : initialCountries;
-          const nextScholarships = (Array.isArray(source.scholarships) ? source.scholarships : initialScholarships).map(normalizeScholarshipRecord);
-          const nextDrafts = source.drafts && typeof source.drafts === 'object' ? source.drafts : {};
-          const nextVault = hydrateVaultData(source.vaultData);
-          const nextLastSync = source.lastSync || Date.now();
-
-          setProfessors(nextProfs);
-          setTargetUniversities(nextUnis);
-          setTargetCountries(nextCountries);
-          setScholarships(nextScholarships);
-          setDrafts(nextDrafts);
-          setVaultData(nextVault);
-          setLastSyncedAt(nextLastSync);
-
-          saveLocalWorkspaceBackup(uid, {
-            professors: nextProfs,
-            targetUniversities: nextUnis,
-            targetCountries: nextCountries,
-            scholarships: nextScholarships,
-            vaultData: nextVault,
-            drafts: nextDrafts,
-            lastSync: nextLastSync,
-          });
-
-          loadedUidRef.current = uid;
-          setIsWorkspaceLoaded(true);
-
-          if (!verified) {
-            setSyncState('verify');
-            return;
+        try {
+          docSnap = await getDoc(docRef);
+        } catch (firstReadError) {
+          if (shouldRetryWithTokenRefresh(firstReadError) && auth?.currentUser) {
+            await ensureFreshVerifiedToken(auth.currentUser, true);
+            docSnap = await getDoc(docRef);
+          } else {
+            throw firstReadError;
           }
-
-          if (shouldMigrateLocal) {
-            const syncTs = Date.now();
-            await writeWorkspaceToCloud(uid, userEmail, {
-              professors: nextProfs,
-              targetUniversities: nextUnis,
-              targetCountries: nextCountries,
-              scholarships: nextScholarships,
-              vaultData: nextVault,
-              drafts: nextDrafts,
-              lastSync: syncTs,
-            }, syncTs);
-            setLastSyncedAt(syncTs);
-          }
-
-          setSyncState('saved');
-          return;
         }
+      } catch (readError) {
+        if (seq !== loadSeqRef.current) return;
+        if (isPermissionDeniedError(readError)) {
+          logStructuredFirestoreError(readError, OperationType.GET, pathForGet);
+        } else {
+          console.error('Error loading data from cloud:', readError);
+        }
+        // Keep isWorkspaceLoaded = false so auto-save never overwrites cloud data on a failed read
+        const fallback = findLocalWorkspaceForMigration(userEmail, uid);
+        if (fallback) {
+          setProfessors(Array.isArray(fallback.professors) ? fallback.professors : initialProfessors);
+          setTargetUniversities(Array.isArray(fallback.targetUniversities) ? fallback.targetUniversities : initialUniversities);
+          setTargetCountries(Array.isArray(fallback.targetCountries) ? fallback.targetCountries : initialCountries);
+          setScholarships((Array.isArray(fallback.scholarships) ? fallback.scholarships : initialScholarships).map(normalizeScholarshipRecord));
+          setDrafts(fallback.drafts || {});
+          setVaultData(hydrateVaultData(fallback.vaultData));
+          if (fallback.lastSync) setLastSyncedAt(fallback.lastSync);
+        }
+        setLoadError(formatWorkspaceSyncError(readError, 'load', { projectId: firebaseProjectId, databaseId: firestoreDatabaseId }));
+        setSyncState('error');
+        return;
+      }
 
+      if (seq !== loadSeqRef.current) return;
+
+      const localMigration = findLocalWorkspaceForMigration(userEmail, uid);
+      let workspaceToSync = null;
+
+      if (docSnap.exists()) {
+        cloudDocExistsRef.current = true;
+        const data = docSnap.data();
+        const cloudHasData = hasMeaningfulWorkspaceData(data);
+        const source = (!cloudHasData && localMigration) ? localMigration : data;
+        const shouldMigrateLocal = Boolean(!cloudHasData && localMigration);
+
+        const nextProfs = Array.isArray(source.professors) ? source.professors : initialProfessors;
+        const nextUnis = Array.isArray(source.targetUniversities) ? source.targetUniversities : initialUniversities;
+        const nextCountries = Array.isArray(source.targetCountries) ? source.targetCountries : initialCountries;
+        const nextScholarships = (Array.isArray(source.scholarships) ? source.scholarships : initialScholarships).map(normalizeScholarshipRecord);
+        const nextDrafts = source.drafts && typeof source.drafts === 'object' ? source.drafts : {};
+        const nextVault = hydrateVaultData(source.vaultData);
+        const nextLastSync = source.lastSync || Date.now();
+
+        setProfessors(nextProfs);
+        setTargetUniversities(nextUnis);
+        setTargetCountries(nextCountries);
+        setScholarships(nextScholarships);
+        setDrafts(nextDrafts);
+        setVaultData(nextVault);
+        setLastSyncedAt(nextLastSync);
+
+        const hydratedPayload = {
+          professors: nextProfs,
+          targetUniversities: nextUnis,
+          targetCountries: nextCountries,
+          scholarships: nextScholarships,
+          vaultData: nextVault,
+          drafts: nextDrafts,
+          lastSync: nextLastSync,
+        };
+        saveLocalWorkspaceBackup(uid, hydratedPayload);
+
+        if (shouldMigrateLocal) {
+          workspaceToSync = { ...hydratedPayload, lastSync: Date.now() };
+        }
+      } else {
         // First-time cloud workspace: auto-migrate any matching local browser data!
         cloudDocExistsRef.current = false;
         const source = localMigration || {};
@@ -902,7 +1033,7 @@ export default function App() {
         setVaultData(nextVault);
         setLastSyncedAt(syncTs);
 
-        saveLocalWorkspaceBackup(uid, {
+        const hydratedPayload = {
           professors: nextProfs,
           targetUniversities: nextUnis,
           targetCountries: nextCountries,
@@ -910,49 +1041,51 @@ export default function App() {
           vaultData: nextVault,
           drafts: nextDrafts,
           lastSync: syncTs,
-        });
+        };
+        saveLocalWorkspaceBackup(uid, hydratedPayload);
+        workspaceToSync = hydratedPayload;
+      }
 
-        loadedUidRef.current = uid;
-        setIsWorkspaceLoaded(true);
+      // Skip the redundant auto-save immediately triggered by setting hydrated state above
+      skipNextAutoSaveRef.current = true;
+      loadedUidRef.current = uid;
+      setIsWorkspaceLoaded(true);
 
-        if (!verified) {
-          setSyncState('verify');
-          return;
-        }
+      if (!tokenVerified) {
+        setSyncState('verify');
+        return;
+      }
 
-        await writeWorkspaceToCloud(uid, userEmail, {
-          professors: nextProfs,
-          targetUniversities: nextUnis,
-          targetCountries: nextCountries,
-          scholarships: nextScholarships,
-          vaultData: nextVault,
-          drafts: nextDrafts,
-          lastSync: syncTs,
-        }, syncTs);
-        setLastSyncedAt(syncTs);
+      if (!workspaceToSync) {
+        setLoadError('');
         setSyncState('saved');
-      } catch (error) {
-        if (isPermissionDeniedError(error)) {
+        return;
+      }
+
+      // Phase 2: Initial cloud write / migration (kept separate so write errors never pretend to be load failures)
+      try {
+        await writeWorkspaceToCloud(uid, userEmail, workspaceToSync, workspaceToSync.lastSync);
+        if (seq !== loadSeqRef.current) return;
+        setLastSyncedAt(workspaceToSync.lastSync);
+        setLoadError('');
+        setSyncState('saved');
+      } catch (writeError) {
+        if (seq !== loadSeqRef.current) return;
+        if (isPermissionDeniedError(writeError) && auth?.currentUser) {
           try {
-            handleFirestoreError(error, OperationType.GET, pathForGet);
+            const refreshedClaim = await ensureFreshVerifiedToken(auth.currentUser, false);
+            if (!refreshedClaim) {
+              setIsEmailVerified(false);
+              setLoadError('');
+              setSyncState('verify');
+              return;
+            }
           } catch {
-            // Structured error already logged for diagnostics
+            // Fall through to honest sync error banner
           }
-        } else {
-          console.error('Error loading data from cloud:', error);
         }
-        // IMPORTANT: Keep isWorkspaceLoaded = false so auto-save never overwrites cloud data on a failed read!
-        const fallback = findLocalWorkspaceForMigration(userEmail, uid);
-        if (fallback) {
-          setProfessors(Array.isArray(fallback.professors) ? fallback.professors : initialProfessors);
-          setTargetUniversities(Array.isArray(fallback.targetUniversities) ? fallback.targetUniversities : initialUniversities);
-          setTargetCountries(Array.isArray(fallback.targetCountries) ? fallback.targetCountries : initialCountries);
-          setScholarships((Array.isArray(fallback.scholarships) ? fallback.scholarships : initialScholarships).map(normalizeScholarshipRecord));
-          setDrafts(fallback.drafts || {});
-          setVaultData(hydrateVaultData(fallback.vaultData));
-          if (fallback.lastSync) setLastSyncedAt(fallback.lastSync);
-        }
-        setLoadError('Could not load your cloud workspace right now. Auto-save is paused to protect your saved data — click Retry Sync.');
+        console.error('Initial Cloud Sync Error:', writeError);
+        setLoadError(formatWorkspaceSyncError(writeError, 'initial-save', { projectId: firebaseProjectId, databaseId: firestoreDatabaseId }));
         setSyncState('error');
       }
       return;
@@ -970,6 +1103,7 @@ export default function App() {
         setDrafts(data.drafts || {});
         setVaultData(hydrateVaultData(data.vaultData));
         if (data.lastSync) setLastSyncedAt(data.lastSync);
+        skipNextAutoSaveRef.current = true;
         loadedUidRef.current = uid;
         setIsWorkspaceLoaded(true);
         setSyncState('saved');
@@ -985,10 +1119,11 @@ export default function App() {
     setScholarships(initialScholarships);
     setDrafts({});
     setVaultData(hydrateVaultData());
+    skipNextAutoSaveRef.current = true;
     loadedUidRef.current = uid;
     setIsWorkspaceLoaded(true);
     setSyncState('saved');
-  }, [writeWorkspaceToCloud]);
+  }, [ensureFreshVerifiedToken, logStructuredFirestoreError, writeWorkspaceToCloud]);
 
   const showVaultSaveConfirmation = (status, message, at = Date.now()) => {
     setVaultSaveNotice({ status, message, at });
@@ -1000,6 +1135,7 @@ export default function App() {
 
   const persistWorkspaceNow = async (options = {}) => {
     const showConfirm = Boolean(options?.showConfirm);
+    const forceTokenRefresh = Boolean(options?.forceTokenRefresh);
     if (!currentUser) {
       if (showConfirm) {
         showVaultSaveConfirmation('error', 'Please sign in before saving your Document Vault.');
@@ -1029,7 +1165,18 @@ export default function App() {
     saveLocalWorkspaceBackup(currentUser.uid, payload);
 
     if (isFirebaseConfigured && db) {
-      if (!(auth?.currentUser?.emailVerified ?? currentUser.emailVerified)) {
+      const activeUser = auth?.currentUser || currentUser;
+      let tokenVerified = Boolean(activeUser?.emailVerified);
+      if (activeUser && (tokenVerified || forceTokenRefresh)) {
+        try {
+          tokenVerified = await ensureFreshVerifiedToken(activeUser, forceTokenRefresh);
+        } catch {
+          tokenVerified = Boolean(activeUser?.emailVerified);
+        }
+      }
+      setIsEmailVerified(tokenVerified);
+      if (!tokenVerified) {
+        setLoadError('');
         setSyncState('verify');
         if (showConfirm) {
           showVaultSaveConfirmation('error', 'Saved locally for now. Verify your email address to sync to the cloud.', syncTimestamp);
@@ -1037,7 +1184,7 @@ export default function App() {
         return false;
       }
       try {
-        await writeWorkspaceToCloud(currentUser.uid, currentUser.email || '', payload, syncTimestamp);
+        await writeWorkspaceToCloud(currentUser.uid, currentUser.email || '', payload, syncTimestamp, { forceTokenRefresh });
         setLastSyncedAt(syncTimestamp);
         setLoadError('');
         setSyncState('saved');
@@ -1051,9 +1198,11 @@ export default function App() {
         return true;
       } catch (error) {
         console.error('Cloud Sync Error:', error);
+        const formattedErr = formatWorkspaceSyncError(error, 'save', syncErrorContext);
+        setLoadError(formattedErr);
         setSyncState('error');
         if (showConfirm) {
-          showVaultSaveConfirmation('error', error?.message?.includes('900 KB') ? error.message : 'Could not save to cloud sync. Your backup is saved locally — please retry.', syncTimestamp);
+          showVaultSaveConfirmation('error', formattedErr, syncTimestamp);
         }
         return false;
       }
@@ -1100,7 +1249,7 @@ export default function App() {
       if (verified) {
         await auth.currentUser.getIdToken(true);
         setVerificationNotice('');
-        await persistWorkspaceNow({ showConfirm: true });
+        await persistWorkspaceNow({ showConfirm: true, forceTokenRefresh: true });
       } else {
         setVerificationNotice('Your email is not verified yet. Open the link in your inbox, then try again.');
       }
@@ -1118,8 +1267,10 @@ export default function App() {
           setIsEmailVerified(Boolean(user.emailVerified));
           loadWorkspaceData(user.uid, user.email || '', user);
         } else {
+          loadSeqRef.current += 1;
           loadedUidRef.current = null;
           cloudDocExistsRef.current = false;
+          skipNextAutoSaveRef.current = false;
           setIsWorkspaceLoaded(false);
           setLoadError('');
           setVerificationNotice('');
@@ -1133,6 +1284,11 @@ export default function App() {
   // 2. Auto-Save to Cloud / Local Storage (Debounced & Guarded against pre-load overwrites)
   useEffect(() => {
     if (!currentUser || isAuthLoading || !isWorkspaceLoaded || loadedUidRef.current !== currentUser.uid) {
+      return;
+    }
+
+    if (skipNextAutoSaveRef.current) {
+      skipNextAutoSaveRef.current = false;
       return;
     }
 
@@ -1163,6 +1319,7 @@ export default function App() {
           setSyncState('saved');
         } catch (error) {
           console.error('Cloud Sync Error:', error);
+          setLoadError(formatWorkspaceSyncError(error, 'save', { projectId: firebaseProjectId, databaseId: firestoreDatabaseId }));
           setSyncState('error');
         }
       } else {
@@ -1207,8 +1364,10 @@ export default function App() {
 
   const handleLogout = () => {
     // Disarm auto-save BEFORE clearing workspace state so logout can never wipe saved data
+    loadSeqRef.current += 1;
     loadedUidRef.current = null;
     cloudDocExistsRef.current = false;
+    skipNextAutoSaveRef.current = false;
     setIsWorkspaceLoaded(false);
     setLoadError('');
     setVerificationNotice('');
@@ -1299,14 +1458,28 @@ export default function App() {
       targetProf.statusPhase !== value &&
       ['Contacted', 'Follow-up 1', 'Replied', 'Accepted'].includes(value);
 
+    const requiresDateUpdate =
+      field === 'statusPhase' &&
+      (value === 'Contacted' || value === 'Follow-up 1') &&
+      targetProf?.statusPhase !== value;
+
     setProfessors(prev => prev.map(p => {
       if (p.id === profId) {
-        const requiresDateUpdate = (field === 'statusPhase') && (value === 'Contacted' || value === 'Follow-up 1') && p.statusPhase !== value;
-        return { ...p, [field]: value, lastContactedDate: requiresDateUpdate ? Date.now() : p.lastContactedDate };
+        return {
+          ...p,
+          [field]: value,
+          lastContactedDate: requiresDateUpdate ? Date.now() : p.lastContactedDate,
+        };
       }
       return p;
     }));
-    if (selectedProf?.id === profId) setSelectedProf(prev => ({ ...prev, [field]: value }));
+    if (selectedProf?.id === profId) {
+      setSelectedProf(prev => (prev ? {
+        ...prev,
+        [field]: value,
+        lastContactedDate: requiresDateUpdate ? Date.now() : prev.lastContactedDate,
+      } : prev));
+    }
     if (isProgressMilestone) recordMomentumAction();
   };
 
@@ -1540,9 +1713,8 @@ export default function App() {
   const searchUniversityAI = async (forceRefresh = false) => {
     if (!isVaultComplete) return;
     if (!uniScoutFilters.country?.trim() || !uniScoutFilters.subject?.trim()) return;
-    const user = isFirebaseConfigured ? auth?.currentUser : getStoredLocalUser();
-    if (!user) {
-      setUniScoutResults({ error: 'Authentication required. Please sign in again.' });
+    if (!isFirebaseConfigured || !auth?.currentUser) {
+      setUniScoutResults({ error: 'Cloud sign-in required. Please sign in with Google to run AI university discovery.' });
       return;
     }
 
@@ -1550,12 +1722,12 @@ export default function App() {
     setUniScoutResults(null);
 
     try {
+      const headers = await getApiAuthHeaders();
       const response = await fetch('/api/generate', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({
           action: 'university_scout',
-          uid: user.uid,
           forceRefresh,
           filters: uniScoutFilters,
           profile: {
@@ -1662,9 +1834,8 @@ export default function App() {
     count = 10,
     forceRefresh = false,
   } = {}) => {
-    const user = isFirebaseConfigured ? auth?.currentUser : getStoredLocalUser();
-    if (!user) {
-      setProgramResearchState({ error: 'Authentication required. Please sign in again.' });
+    if (!isFirebaseConfigured || !auth?.currentUser) {
+      setProgramResearchState({ error: 'Cloud sign-in required. Please sign in with Google to run deep programme research.' });
       return;
     }
 
@@ -1672,12 +1843,12 @@ export default function App() {
     setProgramResearchState((prev) => ({ ...(prev || {}), error: '' }));
 
     try {
+      const headers = await getApiAuthHeaders();
       const response = await fetch('/api/generate', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({
           action: 'program_deep_research',
-          uid: user.uid,
           umbrellaKey,
           umbrellaName,
           customQuery,
@@ -1727,17 +1898,13 @@ export default function App() {
     history = [],
     attachments = [],
   }) => {
-    const user = isFirebaseConfigured ? auth?.currentUser : getStoredLocalUser();
-    if (!user) {
-      throw new Error('Authentication required. Please sign in again.');
-    }
+    const headers = await getApiAuthHeaders();
 
     const response = await fetch('/api/generate', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers,
       body: JSON.stringify({
         action: 'scholarship_app_chat',
-        uid: user.uid,
         scholarship,
         question,
         history,
@@ -1758,9 +1925,8 @@ export default function App() {
 
   const runScholarshipDiscovery = async ({ query = '', filters = {}, forceRefresh = false } = {}) => {
     if (missingScholarshipRequirements.length > 0) return;
-    const user = isFirebaseConfigured ? auth?.currentUser : getStoredLocalUser();
-    if (!user) {
-      setScholarshipDiscoveryState({ error: 'Authentication required. Please sign in again.' });
+    if (!isFirebaseConfigured || !auth?.currentUser) {
+      setScholarshipDiscoveryState({ error: 'Cloud sign-in required. Please sign in with Google to run AI scholarship discovery.' });
       return;
     }
 
@@ -1768,12 +1934,12 @@ export default function App() {
     setScholarshipDiscoveryState(null);
 
     try {
+      const headers = await getApiAuthHeaders();
       const response = await fetch('/api/generate', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({
           action: 'scholarship_scout',
-          uid: user.uid,
           query,
           filters,
           forceRefresh,
@@ -1813,17 +1979,13 @@ export default function App() {
   };
 
   const askScholarshipCounselor = async ({ question, history = [], scholarships: contextScholarships = [] }) => {
-    const user = isFirebaseConfigured ? auth?.currentUser : getStoredLocalUser();
-    if (!user) {
-      throw new Error('Authentication required. Please sign in again.');
-    }
+    const headers = await getApiAuthHeaders();
 
     const response = await fetch('/api/generate', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers,
       body: JSON.stringify({
         action: 'scholarship_counselor',
-        uid: user.uid,
         question,
         history,
         scholarships: contextScholarships,
@@ -1843,9 +2005,8 @@ export default function App() {
 
   const handleGenerateScholarshipReadiness = async (scholarship) => {
     if (!scholarship?.name) return;
-    const user = isFirebaseConfigured ? auth?.currentUser : getStoredLocalUser();
-    if (!user) {
-      setScholarshipReadinessError('Authentication required. Please sign in again.');
+    if (!isFirebaseConfigured || !auth?.currentUser) {
+      setScholarshipReadinessError('Cloud sign-in required. Please sign in with Google to generate a readiness checklist.');
       return;
     }
 
@@ -1853,12 +2014,12 @@ export default function App() {
     setScholarshipReadinessError('');
 
     try {
+      const headers = await getApiAuthHeaders();
       const response = await fetch('/api/generate', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({
           action: 'scholarship_readiness',
-          uid: user.uid,
           scholarship,
           profile: buildVaultProfilePayload(),
         }),
@@ -1973,16 +2134,12 @@ ${signOffName}${vaultQualification || vaultInstitution ? `\n${[vaultQualificatio
   };
 
   const handleFindProfEmail = async (prof) => {
-    const user = isFirebaseConfigured ? auth?.currentUser : getStoredLocalUser();
-    if (!user) {
-      throw new Error('Authentication required. Please sign in again.');
-    }
+    const headers = await getApiAuthHeaders();
     const response = await fetch('/api/generate', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers,
       body: JSON.stringify({
         action: 'find_prof_email',
-        uid: user.uid,
         name: prof?.name || '',
         university: prof?.university || '',
         department: prof?.department || '',
@@ -3118,7 +3275,13 @@ ${signOffName}${vaultQualification || vaultInstitution ? `\n${[vaultQualificatio
               </div>
               <button
                 type="button"
-                onClick={() => loadWorkspaceData(currentUser.uid, currentUser.email || '', currentUser)}
+                onClick={() => {
+                  if (isWorkspaceLoaded && loadedUidRef.current === currentUser.uid) {
+                    persistWorkspaceNow({ showConfirm: true, forceTokenRefresh: true });
+                  } else {
+                    loadWorkspaceData(currentUser.uid, currentUser.email || '', auth?.currentUser || currentUser, { forceTokenRefresh: true });
+                  }
+                }}
                 className="px-3 py-1.5 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 border border-rose-400/40 text-rose-100 text-xs font-semibold shrink-0 flex items-center gap-1.5 transition-colors"
               >
                 <RefreshCw size={13} />
@@ -3282,6 +3445,7 @@ ${signOffName}${vaultQualification || vaultInstitution ? `\n${[vaultQualificatio
               </div>
 
               <GmailOutreachBar
+                key={selectedProf.id}
                 prof={selectedProf}
                 draftText={drafts[selectedProf.id] || ''}
                 onEmailChange={(email) => handleProfUpdate(selectedProf.id, 'email', email)}

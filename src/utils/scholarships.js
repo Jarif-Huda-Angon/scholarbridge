@@ -301,6 +301,8 @@ export const normalizeExternalUrl = (url) => {
   const trimmed = String(url || '').trim();
   if (!trimmed) return '';
   if (/^https?:\/\//i.test(trimmed)) return trimmed;
+  // Reject explicit non-HTTP(S) schemes such as javascript:, data:, vbscript:, file:, etc.
+  if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed)) return '';
   return `https://${trimmed}`;
 };
 

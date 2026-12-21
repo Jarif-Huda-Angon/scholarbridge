@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import { getApiAuthHeaders } from '../firebase';
 import {
   AlertTriangle, ArrowRight, Award, Bell, Building2, Calendar,
   CheckCircle, ChevronRight, Clock, Flame, GraduationCap, Loader2,
@@ -85,9 +86,10 @@ export default function CommandDashboard({
     let cancelled = false;
     (async () => {
       try {
+        const headers = await getApiAuthHeaders();
         const res = await fetch('/api/generate', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers,
           body: JSON.stringify({
             action: 'program_catalog',
             umbrellaKey: 'all',

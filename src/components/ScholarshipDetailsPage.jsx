@@ -786,25 +786,25 @@ export default function ScholarshipDetailsPage({
                 </div>
 
                 <div>
-                  <label className="text-[10px] text-slate-500 uppercase font-bold mb-1 block">Password Hint / Reference</label>
+                  <label className="text-[10px] text-slate-500 uppercase font-bold mb-1 block">Portal Password (Optional)</label>
                   <div className="flex items-center bg-slate-950 rounded-lg border border-slate-700 overflow-hidden focus-within:border-indigo-500">
                     <input
                       type={showPassword ? 'text' : 'password'}
                       value={scholarship.password || ''}
                       onChange={(e) => onUpdateField(scholarship.id, 'password', e.target.value)}
-                      placeholder="e.g. Stored in password manager"
+                      placeholder="Optional — leave blank if using a password manager"
                       className="w-full bg-transparent p-2 text-slate-200 outline-none font-mono"
                     />
                     <button
                       type="button"
                       onClick={() => setShowPassword((p) => !p)}
-                      aria-label="Toggle password hint visibility"
+                      aria-label="Toggle password visibility"
                       className="px-3 text-slate-400 hover:text-white"
                     >
                       {showPassword ? <EyeOff size={14} /> : <Eye size={14} />}
                     </button>
                   </div>
-                  <p className="text-[11px] text-slate-500 mt-1">Store a hint or manager reference rather than a real password.</p>
+                  <p className="text-[11px] text-slate-500 mt-1">Optional — stored with your account data for convenience. Leave blank to use a password manager instead.</p>
                 </div>
 
                 <div className="pt-3 border-t border-slate-800">

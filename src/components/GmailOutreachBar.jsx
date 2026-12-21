@@ -151,14 +151,23 @@ export default function GmailOutreachBar({
     e.target.value = '';
     if (picked.length === 0) return;
 
-    const merged = [...attachments, ...picked].slice(0, MAX_ATTACHMENTS);
+    const combined = [...attachments, ...picked];
+    const wasTruncated = combined.length > MAX_ATTACHMENTS;
+    const merged = combined.slice(0, MAX_ATTACHMENTS);
     const totalBytes = merged.reduce((sum, f) => sum + (f.size || 0), 0);
     if (totalBytes > MAX_TOTAL_BYTES) {
       setStatusNotice({ type: 'error', text: 'Attachments exceed 10 MB total. Please select smaller files.' });
       return;
     }
     setAttachments(merged);
-    setStatusNotice(null);
+    if (wasTruncated) {
+      setStatusNotice({
+        type: 'info',
+        text: `Maximum ${MAX_ATTACHMENTS} attachments allowed — kept the first ${MAX_ATTACHMENTS} file${MAX_ATTACHMENTS === 1 ? '' : 's'} and skipped the extra file${combined.length - MAX_ATTACHMENTS === 1 ? '' : 's'}.`,
+      });
+    } else {
+      setStatusNotice(null);
+    }
   };
 
   const handleRemoveAttachment = (index) => {

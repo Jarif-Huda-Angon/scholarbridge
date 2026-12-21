@@ -356,6 +356,7 @@ async function callGmailApi(endpoint, payload) {
   if (response.status === 401) {
     cachedAccessToken = null;
     cachedUserEmail = null;
+    emitGmailState();
     const err = new Error('Your Gmail session expired. Please reconnect Gmail and try again.');
     err.code = 'TOKEN_EXPIRED';
     throw err;
@@ -373,6 +374,7 @@ async function callGmailApi(endpoint, payload) {
     ) {
       cachedAccessToken = null;
       cachedUserEmail = null;
+      emitGmailState();
       const err = new Error(
         'Gmail permission was missing on this session. Click Reconnect Gmail and check the box to allow drafts and sending emails.'
       );

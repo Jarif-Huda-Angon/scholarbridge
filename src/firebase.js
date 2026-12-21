@@ -36,6 +36,9 @@ export const isFirebaseConfigured = Boolean(
   resolvedConfig?.apiKey && resolvedConfig?.projectId
 );
 
+export const firebaseProjectId = resolvedConfig?.projectId || "";
+export const firestoreDatabaseId = resolvedConfig?.firestoreDatabaseId || "";
+
 export const OperationType = Object.freeze({
   CREATE: "create",
   UPDATE: "update",
@@ -100,6 +103,19 @@ async function testConnection() {
       console.error("Please check your Firebase configuration.");
     }
   }
+}
+
+export async function getApiAuthHeaders() {
+  if (!isFirebaseConfigured || !auth?.currentUser) {
+    const err = new Error("Cloud sign-in is required. Please sign in with Google to use AI features.");
+    err.code = "AUTH_REQUIRED";
+    throw err;
+  }
+  const idToken = await auth.currentUser.getIdToken();
+  return {
+    "Content-Type": "application/json",
+    Authorization: `Bearer ${idToken}`,
+  };
 }
 
 if (isFirebaseConfigured && db) {

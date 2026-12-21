@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { getApiAuthHeaders } from '../firebase';
 import {
   AlertTriangle, Bookmark, Calendar, CheckCircle, Copy, Download, ExternalLink,
   Globe, LayoutGrid, Loader2, Plus, RefreshCw, Search, ShieldCheck, Sparkles,
@@ -72,9 +73,10 @@ export default function MatchedProgramsExplorer({
     let cancelled = false;
     (async () => {
       try {
+        const headers = await getApiAuthHeaders();
         const response = await fetch('/api/generate', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers,
           body: JSON.stringify({
             action: 'program_catalog',
             umbrellaKey: activeUmbrella,

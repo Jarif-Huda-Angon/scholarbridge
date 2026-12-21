@@ -1,6 +1,9 @@
 // api/generate.js
+import fs from 'node:fs';
 import { GoogleGenAI } from '@google/genai';
-import admin from 'firebase-admin';
+import { initializeApp, getApps, cert } from 'firebase-admin/app';
+import { getAuth } from 'firebase-admin/auth';
+import { getFirestore, FieldValue } from 'firebase-admin/firestore';
 import { verifyProfEmailFromOfficialPages } from './profEmailLookup.js';
 import {
   VERIFIED_SCHOLARSHIP_REGISTRY,
@@ -13,29 +16,60 @@ import {
   findUmbrellaKeyForScholarship,
 } from '../server/programCatalog.js';
 
-let db = null;
-const hasAdminConfig = Boolean(
+let appletConfig = {};
+try {
+  appletConfig = JSON.parse(
+    fs.readFileSync(new URL('../firebase-applet-config.json', import.meta.url), 'utf8')
+  );
+} catch (err) {
+  console.warn('Could not read firebase-applet-config.json:', err.message);
+}
+
+const resolvedProjectId =
+  process.env.FIREBASE_PROJECT_ID || appletConfig.projectId || '';
+const resolvedDatabaseId =
+  process.env.FIREBASE_DATABASE_ID || appletConfig.firestoreDatabaseId || '';
+
+const hasAdminCert = Boolean(
   process.env.FIREBASE_PROJECT_ID &&
   process.env.FIREBASE_CLIENT_EMAIL &&
   process.env.FIREBASE_PRIVATE_KEY
 );
 
-if (hasAdminConfig) {
-  try {
-    if (!admin.apps || admin.apps.length === 0) {
-      admin.initializeApp({
-        credential: admin.credential.cert({
-          projectId: process.env.FIREBASE_PROJECT_ID,
-          clientEmail: process.env.FIREBASE_CLIENT_EMAIL,
-          privateKey: process.env.FIREBASE_PRIVATE_KEY.replace(/\\n/g, '\n'),
-        }),
-      });
-    }
-    db = admin.firestore();
-  } catch (err) {
-    console.warn('Firebase Admin initialization skipped:', err.message);
-    db = null;
+let adminApp = null;
+let adminAuth = null;
+let db = null;
+
+try {
+  const existingApps = getApps();
+  if (existingApps.length > 0) {
+    adminApp = existingApps[0];
+  } else if (hasAdminCert) {
+    const normalizedPrivateKey = process.env.FIREBASE_PRIVATE_KEY.replace(/\\n/g, '\n');
+    adminApp = initializeApp({
+      credential: cert({
+        projectId: process.env.FIREBASE_PROJECT_ID,
+        clientEmail: process.env.FIREBASE_CLIENT_EMAIL,
+        privateKey: normalizedPrivateKey,
+      }),
+    });
+  } else if (resolvedProjectId) {
+    // Public-key ID token verification only needs projectId (no service account key required).
+    adminApp = initializeApp({ projectId: resolvedProjectId });
   }
+
+  if (adminApp) {
+    adminAuth = getAuth(adminApp);
+  }
+  if (adminApp && hasAdminCert) {
+    db = resolvedDatabaseId
+      ? getFirestore(adminApp, resolvedDatabaseId)
+      : getFirestore(adminApp);
+  }
+} catch (err) {
+  console.warn('Firebase Admin initialization error:', err.message);
+  adminAuth = null;
+  db = null;
 }
 
 // In-memory fallbacks when Firebase Admin credentials are not configured
@@ -195,7 +229,7 @@ async function deductUserQuota(uid, tier, userRef) {
   if (tier !== 'free') return;
   if (db && userRef) {
     await userRef.update({
-      drafts_used_this_week: admin.firestore.FieldValue.increment(1),
+      drafts_used_this_week: FieldValue.increment(1),
     });
   } else {
     const existing = memoryUsers.get(uid) || { tier: 'free', drafts_used_this_week: 0 };
@@ -1953,7 +1987,44 @@ export default async function handler(req, res) {
     return res.status(405).json({ error: 'Method Not Allowed' });
   }
 
-  const { action, prompt, systemPrompt, uid } = req.body || {};
+  // Strictly require & verify Firebase Auth Bearer ID token; never trust req.body.uid.
+  const authHeader = String(req.headers?.authorization || '');
+  const bearerMatch = authHeader.match(/^Bearer\s+(.+)$/i);
+  const idToken = bearerMatch ? bearerMatch[1].trim() : '';
+
+  if (!idToken) {
+    return res.status(401).json({
+      error: 'UNAUTHORIZED',
+      message: 'Authentication required. Please sign in with your Google or cloud account.',
+    });
+  }
+
+  if (!adminAuth) {
+    return res.status(500).json({
+      error: 'AUTH_MISCONFIGURED',
+      message: 'Server authentication verification is not configured.',
+    });
+  }
+
+  let decodedToken;
+  try {
+    decodedToken = await adminAuth.verifyIdToken(idToken);
+  } catch {
+    return res.status(401).json({
+      error: 'INVALID_TOKEN',
+      message: 'Invalid or expired authentication token. Please sign in again.',
+    });
+  }
+
+  const uid = decodedToken?.uid;
+  if (!uid) {
+    return res.status(401).json({
+      error: 'INVALID_TOKEN',
+      message: 'Invalid authentication token payload.',
+    });
+  }
+
+  const { action, prompt, systemPrompt } = req.body || {};
   if (action === 'program_catalog') {
     try {
       return await handleProgramCatalog(req, res);
@@ -1961,10 +2032,6 @@ export default async function handler(req, res) {
       console.error('Program Catalog Error:', err.message);
       return res.status(500).json({ error: 'CATALOG_FAILED', message: err.message });
     }
-  }
-
-  if (!uid) {
-    return res.status(401).json({ error: 'Unauthorized: No User ID provided.' });
   }
 
   try {
