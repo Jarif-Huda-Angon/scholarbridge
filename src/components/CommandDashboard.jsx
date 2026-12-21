@@ -99,7 +99,11 @@ export default function CommandDashboard({
           }),
         });
         const data = await res.json();
-        if (cancelled || !res.ok) return;
+        if (cancelled) return;
+        if (!res.ok) {
+          setCatalogStats((prev) => ({ ...prev, loading: false }));
+          return;
+        }
         const programs = Array.isArray(data.programs) ? data.programs : [];
         setCatalogStats({
           loading: false,

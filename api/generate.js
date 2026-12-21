@@ -21,17 +21,24 @@ try {
   appletConfig = JSON.parse(
     fs.readFileSync(new URL('../firebase-applet-config.json', import.meta.url), 'utf8')
   );
-} catch (err) {
-  console.warn('Could not read firebase-applet-config.json:', err.message);
+} catch {
+  try {
+    appletConfig = JSON.parse(
+      fs.readFileSync(`${process.cwd()}/firebase-applet-config.json`, 'utf8')
+    );
+  } catch (err) {
+    console.warn('Could not read firebase-applet-config.json:', err.message);
+  }
 }
 
-const resolvedProjectId =
-  process.env.FIREBASE_PROJECT_ID || appletConfig.projectId || '';
+const envProjectId = (process.env.FIREBASE_PROJECT_ID || '').trim();
+const clientProjectId = (appletConfig.projectId || '').trim();
+const resolvedProjectId = clientProjectId || envProjectId;
 const resolvedDatabaseId =
   process.env.FIREBASE_DATABASE_ID || appletConfig.firestoreDatabaseId || '';
 
 const hasAdminCert = Boolean(
-  process.env.FIREBASE_PROJECT_ID &&
+  envProjectId &&
   process.env.FIREBASE_CLIENT_EMAIL &&
   process.env.FIREBASE_PRIVATE_KEY
 );
@@ -42,29 +49,42 @@ let db = null;
 
 try {
   const existingApps = getApps();
-  if (existingApps.length > 0) {
-    adminApp = existingApps[0];
-  } else if (hasAdminCert) {
+  const defaultApp = existingApps.find((a) => a.name === '[DEFAULT]') || null;
+
+  if (hasAdminCert) {
+    if (clientProjectId && envProjectId !== clientProjectId) {
+      console.warn(
+        `FIREBASE_PROJECT_ID (${envProjectId}) differs from firebase-applet-config.json projectId (${clientProjectId}); verifying ID tokens against ${clientProjectId}.`
+      );
+    }
     const normalizedPrivateKey = process.env.FIREBASE_PRIVATE_KEY.replace(/\\n/g, '\n');
-    adminApp = initializeApp({
-      credential: cert({
-        projectId: process.env.FIREBASE_PROJECT_ID,
-        clientEmail: process.env.FIREBASE_CLIENT_EMAIL,
-        privateKey: normalizedPrivateKey,
-      }),
-    });
+    adminApp =
+      defaultApp ||
+      initializeApp({
+        credential: cert({
+          projectId: envProjectId,
+          clientEmail: process.env.FIREBASE_CLIENT_EMAIL,
+          privateKey: normalizedPrivateKey,
+        }),
+      });
+    // Only bind Admin Firestore when the service account matches the active client project.
+    if (!clientProjectId || envProjectId === clientProjectId) {
+      db = resolvedDatabaseId
+        ? getFirestore(adminApp, resolvedDatabaseId)
+        : getFirestore(adminApp);
+    }
   } else if (resolvedProjectId) {
     // Public-key ID token verification only needs projectId (no service account key required).
-    adminApp = initializeApp({ projectId: resolvedProjectId });
+    adminApp = defaultApp || initializeApp({ projectId: resolvedProjectId });
   }
 
-  if (adminApp) {
+  if (clientProjectId && hasAdminCert && envProjectId !== clientProjectId) {
+    const verifierApp =
+      existingApps.find((a) => a.name === 'token-verifier') ||
+      initializeApp({ projectId: clientProjectId }, 'token-verifier');
+    adminAuth = getAuth(verifierApp);
+  } else if (adminApp) {
     adminAuth = getAuth(adminApp);
-  }
-  if (adminApp && hasAdminCert) {
-    db = resolvedDatabaseId
-      ? getFirestore(adminApp, resolvedDatabaseId)
-      : getFirestore(adminApp);
   }
 } catch (err) {
   console.warn('Firebase Admin initialization error:', err.message);
@@ -2009,9 +2029,12 @@ export default async function handler(req, res) {
   let decodedToken;
   try {
     decodedToken = await adminAuth.verifyIdToken(idToken);
-  } catch {
+  } catch (err) {
+    const reason = typeof err?.code === 'string' && err.code ? err.code : 'invalid_token';
+    console.warn('verifyIdToken failed:', reason, err?.message || err);
     return res.status(401).json({
       error: 'INVALID_TOKEN',
+      reason,
       message: 'Invalid or expired authentication token. Please sign in again.',
     });
   }

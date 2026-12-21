@@ -34,6 +34,7 @@ import {
 import {
   buildWorkspaceWritePayload,
   formatWorkspaceSyncError,
+  inspectWorkspaceWritePayload,
   isTokenEmailVerifiedMismatch,
   shouldRetryWithTokenRefresh,
 } from './utils/firestoreSync';
@@ -738,6 +739,7 @@ export default function App() {
   const [syncState, setSyncState] = useState(() => (isFirebaseConfigured ? 'loading' : 'saved'));
   const [isWorkspaceLoaded, setIsWorkspaceLoaded] = useState(() => !isFirebaseConfigured);
   const [loadError, setLoadError] = useState('');
+  const [syncDiagnostic, setSyncDiagnostic] = useState('');
   const [verificationNotice, setVerificationNotice] = useState('');
   const [isEmailVerified, setIsEmailVerified] = useState(true);
   const loadedUidRef = useRef(isFirebaseConfigured ? null : getStoredLocalUser()?.uid || null);
@@ -847,6 +849,41 @@ export default function App() {
     }
   }, []);
 
+  const buildWriteDiagnosticTag = useCallback(async (docRef, payload, isCreateAttempt, targetUid) => {
+    const activeUser = auth?.currentUser;
+    let claimVerified = 'missing';
+    const providers = Array.isArray(activeUser?.providerData)
+      ? activeUser.providerData.map((p) => p?.providerId).filter(Boolean)
+      : [];
+    if (activeUser && typeof activeUser.getIdTokenResult === 'function') {
+      try {
+        const res = await activeUser.getIdTokenResult(false);
+        if (res?.claims && 'email_verified' in res.claims) {
+          claimVerified = res.claims.email_verified;
+        }
+      } catch {
+        claimVerified = 'error';
+      }
+    }
+    let existingData = null;
+    try {
+      const snap = await getDoc(docRef);
+      if (snap.exists()) existingData = snap.data();
+    } catch {
+      existingData = null;
+    }
+    return inspectWorkspaceWritePayload({
+      payload,
+      existingData,
+      isCreate: isCreateAttempt,
+      targetUid,
+      authUid: activeUser?.uid || '',
+      profileVerified: Boolean(activeUser?.emailVerified),
+      claimVerified,
+      providers,
+    });
+  }, []);
+
   const writeWorkspaceToCloud = useCallback((uid, userEmail, workspace, syncTimestamp, options = {}) => {
     const runWrite = async () => {
       const pathForWrite = `users/${uid}`;
@@ -861,8 +898,13 @@ export default function App() {
         await ensureFreshVerifiedToken(auth.currentUser, true);
       }
 
+      let lastAttemptPayload = null;
+      let lastAttemptIsCreate = !cloudDocExistsRef.current;
+
       const attemptWrite = async (isCreateAttempt) => {
         const firestorePayload = buildFirestorePayload(workspace, userEmail, isCreateAttempt, syncTimestamp);
+        lastAttemptPayload = firestorePayload;
+        lastAttemptIsCreate = isCreateAttempt;
         if (isCreateAttempt) {
           await setDoc(docRef, firestorePayload);
         } else {
@@ -891,6 +933,9 @@ export default function App() {
             return;
           } catch (retryError) {
             if (isPermissionDeniedError(retryError)) {
+              const diag = await buildWriteDiagnosticTag(docRef, lastAttemptPayload, lastAttemptIsCreate, uid);
+              retryError.syncDiagnostic = diag;
+              console.error('Firestore Write Diagnostic:', diag);
               logStructuredFirestoreError(retryError, OperationType.WRITE, pathForWrite);
             }
             throw retryError;
@@ -898,6 +943,9 @@ export default function App() {
         }
 
         if (isPermissionDeniedError(firstError)) {
+          const diag = await buildWriteDiagnosticTag(docRef, lastAttemptPayload, lastAttemptIsCreate, uid);
+          firstError.syncDiagnostic = diag;
+          console.error('Firestore Write Diagnostic:', diag);
           logStructuredFirestoreError(firstError, OperationType.WRITE, pathForWrite);
         }
         throw firstError;
@@ -907,11 +955,12 @@ export default function App() {
     const next = writeChainRef.current.catch(() => {}).then(runWrite);
     writeChainRef.current = next;
     return next;
-  }, [buildFirestorePayload, ensureFreshVerifiedToken, logStructuredFirestoreError]);
+  }, [buildFirestorePayload, buildWriteDiagnosticTag, ensureFreshVerifiedToken, logStructuredFirestoreError]);
 
   const loadWorkspaceData = useCallback(async (uid, userEmail = '', firebaseUser = null, options = {}) => {
     const seq = ++loadSeqRef.current;
     setLoadError('');
+    setSyncDiagnostic('');
     setIsWorkspaceLoaded(false);
     loadedUidRef.current = null;
     skipNextAutoSaveRef.current = false;
@@ -1068,6 +1117,7 @@ export default function App() {
         if (seq !== loadSeqRef.current) return;
         setLastSyncedAt(workspaceToSync.lastSync);
         setLoadError('');
+        setSyncDiagnostic('');
         setSyncState('saved');
       } catch (writeError) {
         if (seq !== loadSeqRef.current) return;
@@ -1077,6 +1127,7 @@ export default function App() {
             if (!refreshedClaim) {
               setIsEmailVerified(false);
               setLoadError('');
+              setSyncDiagnostic('');
               setSyncState('verify');
               return;
             }
@@ -1085,6 +1136,7 @@ export default function App() {
           }
         }
         console.error('Initial Cloud Sync Error:', writeError);
+        setSyncDiagnostic(writeError?.syncDiagnostic || '');
         setLoadError(formatWorkspaceSyncError(writeError, 'initial-save', { projectId: firebaseProjectId, databaseId: firestoreDatabaseId }));
         setSyncState('error');
       }
@@ -1187,6 +1239,7 @@ export default function App() {
         await writeWorkspaceToCloud(currentUser.uid, currentUser.email || '', payload, syncTimestamp, { forceTokenRefresh });
         setLastSyncedAt(syncTimestamp);
         setLoadError('');
+        setSyncDiagnostic('');
         setSyncState('saved');
         if (showConfirm) {
           showVaultSaveConfirmation(
@@ -1199,6 +1252,7 @@ export default function App() {
       } catch (error) {
         console.error('Cloud Sync Error:', error);
         const formattedErr = formatWorkspaceSyncError(error, 'save', syncErrorContext);
+        setSyncDiagnostic(error?.syncDiagnostic || '');
         setLoadError(formattedErr);
         setSyncState('error');
         if (showConfirm) {
@@ -1316,9 +1370,11 @@ export default function App() {
           await writeWorkspaceToCloud(currentUser.uid, currentUser.email || '', payload, syncTimestamp);
           setLastSyncedAt(syncTimestamp);
           setLoadError('');
+          setSyncDiagnostic('');
           setSyncState('saved');
         } catch (error) {
           console.error('Cloud Sync Error:', error);
+          setSyncDiagnostic(error?.syncDiagnostic || '');
           setLoadError(formatWorkspaceSyncError(error, 'save', { projectId: firebaseProjectId, databaseId: firestoreDatabaseId }));
           setSyncState('error');
         }
@@ -1370,6 +1426,7 @@ export default function App() {
     skipNextAutoSaveRef.current = false;
     setIsWorkspaceLoaded(false);
     setLoadError('');
+    setSyncDiagnostic('');
     setVerificationNotice('');
     setAuthView('landing');
     setActiveTab('dashboard');
@@ -3271,7 +3328,14 @@ ${signOffName}${vaultQualification || vaultInstitution ? `\n${[vaultQualificatio
             <div className="mb-4 bg-rose-500/10 border border-rose-500/40 rounded-xl px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div className="flex items-start gap-2.5 text-xs text-rose-200 leading-relaxed">
                 <AlertTriangle size={16} className="text-rose-400 shrink-0 mt-0.5" />
-                <span>{loadError}</span>
+                <div className="space-y-1">
+                  <span>{loadError}</span>
+                  {syncDiagnostic && (
+                    <p className="font-mono text-[11px] text-rose-300/90 break-all">
+                      Diagnostic: {syncDiagnostic}
+                    </p>
+                  )}
+                </div>
               </div>
               <button
                 type="button"

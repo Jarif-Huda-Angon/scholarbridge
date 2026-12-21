@@ -6,6 +6,7 @@ import {
   buildFirestoreQuotaUpgradeUrl,
   buildWorkspaceWritePayload,
   formatWorkspaceSyncError,
+  inspectWorkspaceWritePayload,
   isTokenEmailVerifiedMismatch,
   parseFirestoreError,
   shouldRetryWithTokenRefresh,
@@ -142,4 +143,41 @@ test('buildWorkspaceWritePayload matches firestore.rules create vs update key co
   assert.equal('tier' in updatePayload, false);
   assert.equal('drafts_used_this_week' in updatePayload, false);
   assert.equal('createdAt' in updatePayload, false);
+});
+
+test('inspectWorkspaceWritePayload flags exact rule mismatches without exposing PII', () => {
+  const cleanTag = inspectWorkspaceWritePayload({
+    payload: {
+      email: 'user@example.com',
+      tier: 'free',
+      drafts_used_this_week: 0,
+      professors: [{ id: 'p1' }],
+      vaultData: { fullName: 'Test', customLinks: [] },
+      drafts: {},
+      lastSync: 123,
+    },
+    isCreate: true,
+    targetUid: 'user_123',
+    authUid: 'user_123',
+    profileVerified: true,
+    claimVerified: true,
+    providers: ['password'],
+  });
+  assert.match(cleanTag, /op=create/);
+  assert.match(cleanTag, /issues=none/);
+  assert.doesNotMatch(cleanTag, /user@example\.com/);
+
+  const badTag = inspectWorkspaceWritePayload({
+    payload: { email: 'user@example.com', vaultData: { fullName: 'Test', bogus: 'x' } },
+    existingData: { legacyField: 123, tier: 'free' },
+    isCreate: false,
+    targetUid: 'user_123',
+    authUid: 'user_123',
+    profileVerified: true,
+    claimVerified: false,
+    providers: ['password'],
+  });
+  assert.match(badTag, /claimVerified=false/);
+  assert.match(badTag, /extraVaultKeys=bogus/);
+  assert.match(badTag, /extraExistingKeys=legacyField/);
 });
